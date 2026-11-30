@@ -41,10 +41,13 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/artisoft-io/jetstore/jets/agentic/audit"
 	"github.com/artisoft-io/jetstore/jets/agentic/detectrun"
+	"github.com/artisoft-io/jetstore/jets/agentic/feedsummary"
+	"github.com/artisoft-io/jetstore/jets/agentic/retention"
 	"github.com/artisoft-io/jetstore/jets/awsi"
 	"github.com/artisoft-io/jetstore/jets/user"
 	"github.com/jackc/pgx/v5"
@@ -105,6 +108,12 @@ type AgenticAction struct {
 	States []string `json:"states"`
 	Limit  int      `json:"limit"`
 
+	// list_proposals and list_incidents: the page asked for, and the IDE's
+	// client filter, "" for every client. A row whose session no registry
+	// names has no client, and a client filter does not show it.
+	Offset int    `json:"offset"`
+	Client string `json:"client"`
+
 	// get_proposal, record_approval
 	ProposalId string `json:"proposalId"`
 
@@ -119,6 +128,10 @@ type AgenticAction struct {
 
 	// get_incident
 	IncidentId string `json:"incidentId"`
+
+	// find_session_incidents: a delivery's session, or a pipeline run's, whose
+	// incidents are asked for.
+	SessionId string `json:"sessionId"`
 
 	// record_approval. There is no `actor` and no `tier`: the actor is the
 	// authenticated user and the tier is read from the run. A request that
@@ -164,7 +177,7 @@ type AgenticAction struct {
 // fake that returns a damaged chain is the only cheap way to assert that,
 // because the append-only trigger makes a real one impossible to produce.
 type agenticOps interface {
-	ListProposals(ctx context.Context, states []string, limit int) ([]audit.ProposalSummary, error)
+	ListProposals(ctx context.Context, states []string, page audit.ListPage) ([]audit.ProposalSummary, int, error)
 	ReadProposal(ctx context.Context, proposalId string) (*audit.Proposal, error)
 	ApprovalsFor(ctx context.Context, subjectRef string) ([]audit.Approval, error)
 	ReadTranscript(ctx context.Context, runId string) (*audit.Transcript, error)
@@ -176,7 +189,10 @@ type agenticOps interface {
 	// verdict, and `RecordIncidentTransition` below is what finally writes one.
 	// Until it existed, `HumanVerdicts` — *the labelled population, as a query*
 	// — had no writer that could put a row in it.
-	ListIncidents(ctx context.Context, statuses []string, limit int) ([]audit.IncidentSummary, error)
+	ListIncidents(ctx context.Context, statuses []string, page audit.ListPage) ([]audit.IncidentSummary, int, error)
+	// IncidentSpans reads, for the incidents of one list page, when each was
+	// first and last seen and how many deliveries it stands for.
+	IncidentSpans(ctx context.Context, incidents []audit.IncidentSummary) (map[string]IncidentSpan, error)
 	// ReadIncident takes the PHI decision rather than making it: the audit
 	// package redacts inside the read, so a handler cannot obtain an
 	// unredacted Evidence without having passed audit.DisclosePHI.
@@ -194,6 +210,26 @@ type agenticOps interface {
 	// on the far side of this call — the remaining step was named as "one
 	// call", and this is it.
 	RecordIncidentTransition(ctx context.Context, t *audit.IncidentTransition) (int, error)
+	// FeedIncidentSummary renders a feed incident's summary at read time, from
+	// its findings, the feed's declaration and its ranked readings. Nothing is
+	// stored, so the summary of an incident read twice is rendered twice.
+	FeedIncidentSummary(ctx context.Context, inc *audit.Incident) (*feedsummary.Summary, error)
+	// IncidentInputs returns the file keys and source types registered under an
+	// incident's session, which is how a person finds its pipeline runs.
+	IncidentInputs(ctx context.Context, sessionID string) ([]audit.IncidentInput, error)
+	// SessionIncidents returns the incidents a session belongs to: its own,
+	// those of the input sessions of the runs it is the session of, and, for a
+	// later delivery of a feed's standing condition, the condition's incident
+	// on another delivery, which only the feedcondition resolver can name.
+	SessionIncidents(ctx context.Context, sessionID string) (*SessionIncidents, error)
+	// IncidentCondition returns a feed incident's condition, read live through
+	// the same resolver: nil with a reason when no single feed's condition
+	// holds the incident's session.
+	IncidentCondition(ctx context.Context, inc *audit.Incident) (*IncidentCondition, string, error)
+	// RunIncident returns what a run incident adds to its page: its error
+	// code, the codes of its run with their stored rows, and its run condition,
+	// read live through the runcondition package. Nil for a feed incident.
+	RunIncident(ctx context.Context, inc *audit.Incident) (*RunIncidentDetail, error)
 	// The Detection screen: the runs the detection commands recorded,
 	// the deployed task those runs come from, and starting it now. The ECS half
 	// is behind the same seam so the dispatch is testable without AWS.
@@ -204,6 +240,32 @@ type agenticOps interface {
 	DescribeDetectionTasks(ctx context.Context, t awsi.AgenticDetectTarget, arns []string) (map[string]awsi.AgenticDetectTaskState, error)
 }
 
+// purgedReader is what says an incident the database does not hold was
+// purged. It is apart from agenticOps so a test's ops need not implement it: an
+// ops without it says nothing is purged, and a missing incident is a 404.
+type purgedReader interface {
+	PurgedIncidents(ctx context.Context, ids []string) ([]retention.Purged, error)
+}
+
+// purgedOf returns the ids among ids that name a purged incident, or none when
+// ops cannot say or the read fails (logged): a page is not failed for it.
+func purgedOf(ctx context.Context, ops agenticOps, ids []string) []retention.Purged {
+	r, ok := ops.(purgedReader)
+	if !ok || len(ids) == 0 {
+		return nil
+	}
+	p, err := r.PurgedIncidents(ctx, ids)
+	if err != nil {
+		log.Printf("while asking whether incidents %v were purged: %v", ids, err)
+		return nil
+	}
+	return p
+}
+
+func (o pgOps) PurgedIncidents(ctx context.Context, ids []string) ([]retention.Purged, error) {
+	return retention.ReadPurged(ctx, o.db, ids)
+}
+
 // pgOps is the production implementation over the server's pool.
 type pgOps struct{ db pgxPool }
 
@@ -212,12 +274,14 @@ type pgOps struct{ db pgxPool }
 // substitute one.
 type pgxPool interface {
 	audit.Querier
+	// QueryRow is what the feed incident summary's reads take beside Query.
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
 	Begin(ctx context.Context) (pgx.Tx, error)
 	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
 }
 
-func (o pgOps) ListProposals(ctx context.Context, states []string, limit int) ([]audit.ProposalSummary, error) {
-	return audit.ListProposals(ctx, o.db, states, limit)
+func (o pgOps) ListProposals(ctx context.Context, states []string, page audit.ListPage) ([]audit.ProposalSummary, int, error) {
+	return audit.ListProposalPage(ctx, o.db, states, page)
 }
 func (o pgOps) ReadProposal(ctx context.Context, id string) (*audit.Proposal, error) {
 	return audit.ReadProposal(ctx, o.db, id)
@@ -234,8 +298,11 @@ func (o pgOps) RunTier(ctx context.Context, runId string) (string, error) {
 func (o pgOps) RecordApproval(ctx context.Context, a *audit.Approval) (int, error) {
 	return audit.RecordApproval(ctx, o.db, a)
 }
-func (o pgOps) ListIncidents(ctx context.Context, statuses []string, limit int) ([]audit.IncidentSummary, error) {
-	return audit.ListIncidents(ctx, o.db, statuses, limit)
+func (o pgOps) ListIncidents(ctx context.Context, statuses []string, page audit.ListPage) ([]audit.IncidentSummary, int, error) {
+	return audit.ListIncidentPage(ctx, o.db, statuses, page)
+}
+func (o pgOps) IncidentSpans(ctx context.Context, incidents []audit.IncidentSummary) (map[string]IncidentSpan, error) {
+	return readIncidentSpans(ctx, o.db, incidents)
 }
 func (o pgOps) ReadIncident(ctx context.Context, id string, phi audit.PHIAccess) (*audit.Incident, error) {
 	return audit.ReadIncident(ctx, o.db, id, phi)
@@ -245,6 +312,21 @@ func (o pgOps) IncidentTransitionsFor(ctx context.Context, ref string) ([]audit.
 }
 func (o pgOps) RecordIncidentTransition(ctx context.Context, t *audit.IncidentTransition) (int, error) {
 	return audit.RecordIncidentTransition(ctx, o.db, t)
+}
+func (o pgOps) FeedIncidentSummary(ctx context.Context, inc *audit.Incident) (*feedsummary.Summary, error) {
+	return feedsummary.Summarise(ctx, o.db, inc)
+}
+func (o pgOps) IncidentInputs(ctx context.Context, sessionID string) ([]audit.IncidentInput, error) {
+	return audit.IncidentInputs(ctx, o.db, sessionID)
+}
+func (o pgOps) SessionIncidents(ctx context.Context, sessionID string) (*SessionIncidents, error) {
+	return readSessionIncidents(ctx, o.db, sessionID)
+}
+func (o pgOps) IncidentCondition(ctx context.Context, inc *audit.Incident) (*IncidentCondition, string, error) {
+	return readIncidentCondition(ctx, o.db, inc)
+}
+func (o pgOps) RunIncident(ctx context.Context, inc *audit.Incident) (*RunIncidentDetail, error) {
+	return readRunIncident(ctx, o.db, inc)
 }
 
 // DoAgenticAction ----------------------------------------------------------
@@ -318,6 +400,8 @@ func agenticDispatch(ctx context.Context, ops agenticOps, a *AgenticAction, acto
 		return getIncident(ctx, ops, a, phi)
 	case "record_incident_transition":
 		return recordIncidentTransition(ctx, ops, a, actor)
+	case "find_session_incidents":
+		return findSessionIncidents(ctx, ops, a)
 	case "list_detection_runs":
 		return listDetectionRuns(ctx, ops, a)
 	case "run_detection":
@@ -328,7 +412,7 @@ func agenticDispatch(ctx context.Context, ops agenticOps, a *AgenticAction, acto
 }
 
 func listProposals(ctx context.Context, ops agenticOps, a *AgenticAction) (*map[string]any, int, error) {
-	rows, err := ops.ListProposals(ctx, a.States, a.Limit)
+	rows, total, err := ops.ListProposals(ctx, a.States, audit.ListPage{Client: a.Client, Limit: a.Limit, Offset: a.Offset})
 	if err != nil {
 		return nil, http.StatusBadRequest, err
 	}
@@ -344,16 +428,19 @@ func listProposals(ctx context.Context, ops agenticOps, a *AgenticAction) (*map[
 			"affectedPipelineCount":    p.AffectedPipelineCount,
 			"generatedTestCount":       p.GeneratedTestCount,
 			"lastDecisionAt":           timeOrEmpty(p.LastDecisionAt),
+			"client":                   p.Client,
+			"objectType":               p.ObjectType,
 			// The transitions travel with each row so the list can show which
 			// proposals are still movable without a request per row. It is the
 			// same table the detail screen decides its buttons from.
-			"transitions": transitionsOrEmpty(p.ApprovalState),
+			"transitions": transitionsOrEmpty(p.ApprovalState, p.DecidedWithoutRun()),
 		})
 	}
 	// `states` is echoed back because the screen renders it as the active
 	// filter, and echoing what the server understood is cheaper than trusting
 	// that the request and the response agree.
-	return &map[string]any{"proposals": out, "states": nonEmptyStrings(a.States)}, http.StatusOK, nil
+	return &map[string]any{"proposals": out, "states": nonEmptyStrings(a.States), "total": total,
+		"offset": a.Offset, "client": a.Client}, http.StatusOK, nil
 }
 
 func getProposal(ctx context.Context, ops agenticOps, a *AgenticAction) (*map[string]any, int, error) {
@@ -395,7 +482,7 @@ func getProposal(ctx context.Context, ops agenticOps, a *AgenticAction) (*map[st
 			"modelVersion":   p.ModelVersion,
 		},
 		"approvals":   decisions,
-		"transitions": transitionsOrEmpty(p.ApprovalState),
+		"transitions": transitionsOrEmpty(p.ApprovalState, p.DecidedWithoutRun()),
 		"terminal":    audit.Terminal(p.ApprovalState),
 	}, http.StatusOK, nil
 }
@@ -467,20 +554,31 @@ func recordApproval(ctx context.Context, ops agenticOps, a *AgenticAction, actor
 			SubjectRef: p.ProposalId, Expected: a.FromState,
 		}
 	}
-	if !audit.TransitionAllowed(p.ApprovalState, a.ToState) {
+	if !audit.ProposalTransitionAllowed(p.ApprovalState, a.ToState, p.DecidedWithoutRun()) {
 		return nil, http.StatusBadRequest, fmt.Errorf(
 			"proposal %s is in %s, from which %q is not a permitted transition; permitted: %v",
-			p.ProposalId, p.ApprovalState, a.ToState, transitionsOrEmpty(p.ApprovalState))
+			p.ProposalId, p.ApprovalState, a.ToState, transitionsOrEmpty(p.ApprovalState, p.DecidedWithoutRun()))
 	}
 
 	// The tier comes from the run, never from the request. See audit.RunTier.
-	tier, err := ops.RunTier(ctx, p.TriggerRef)
-	if err != nil {
-		var missing *audit.ErrNoRun
-		if errors.As(err, &missing) {
-			return nil, http.StatusConflict, err
+	//
+	// **A proposal no run produced is decided without one**: its trigger_ref
+	// names the incident that prompted it, so there is no run to read a tier
+	// from and no chain to join. The decision is recorded at
+	// audit.RunlessDecisionTier, under the session's user, with run_ref
+	// holding the trigger_ref, and appends no chain event, which is a verdict
+	// on a runless incident's precedent. Every other proposal takes the path
+	// below unchanged.
+	tier := audit.RunlessDecisionTier
+	unchained := p.DecidedWithoutRun()
+	if !unchained {
+		if tier, err = ops.RunTier(ctx, p.TriggerRef); err != nil {
+			var missing *audit.ErrNoRun
+			if errors.As(err, &missing) {
+				return nil, http.StatusConflict, err
+			}
+			return nil, http.StatusInternalServerError, err
 		}
-		return nil, http.StatusInternalServerError, err
 	}
 
 	decidedAt := time.Now().UTC()
@@ -497,6 +595,7 @@ func recordApproval(ctx context.Context, ops agenticOps, a *AgenticAction, actor
 		TierAtEvent:       tier,
 		DecidedAt:         decidedAt,
 		DecisionRationale: a.Rationale,
+		Unchained:         unchained,
 	}
 	seq, err := ops.RecordApproval(ctx, ap)
 	if err != nil {
@@ -518,9 +617,10 @@ func recordApproval(ctx context.Context, ops agenticOps, a *AgenticAction, actor
 		"tierAtEvent":     ap.TierAtEvent,
 		"decidedAt":       timeOrEmpty(ap.DecidedAt),
 		// The seq the chain trigger assigned, so a caller can cite the audit
-		// row its decision produced.
+		// row its decision produced; 0 when the decision joined no chain.
 		"auditSeq":    seq,
-		"transitions": transitionsOrEmpty(ap.ToState),
+		"chained":     !unchained,
+		"transitions": transitionsOrEmpty(ap.ToState, unchained),
 	}, http.StatusOK, nil
 }
 
@@ -535,16 +635,39 @@ func recordApproval(ctx context.Context, ops agenticOps, a *AgenticAction, actor
 // is the risk arriving through the wire rather than through the prose.
 
 func listIncidents(ctx context.Context, ops agenticOps, a *AgenticAction) (*map[string]any, int, error) {
-	rows, err := ops.ListIncidents(ctx, a.Statuses, a.Limit)
+	rows, total, err := ops.ListIncidents(ctx, a.Statuses, audit.ListPage{Client: a.Client, Limit: a.Limit, Offset: a.Offset})
+	if err != nil {
+		return nil, incidentErrorCode(err), err
+	}
+	// Read for the page only: the spans of a feed incident come from its
+	// condition, which is read per feed, so the cost is bounded by the page.
+	spans, err := ops.IncidentSpans(ctx, rows)
 	if err != nil {
 		return nil, incidentErrorCode(err), err
 	}
 	out := make([]map[string]any, 0, len(rows))
 	for _, i := range rows {
-		out = append(out, incidentRow(i))
+		row := incidentRow(i)
+		// "" when no registry names the session; only the list reads them.
+		row["client"], row["objectType"] = i.Client, i.ObjectType
+		sp := spans[i.IncidentId]
+		row["firstSeen"], row["lastSeen"], row["count"], row["fromCondition"], row["fromRunCondition"] =
+			timeOrEmpty(sp.First), timeOrEmpty(sp.Last), sp.Count, sp.FromCondition, sp.FromRunCondition
+		// Only where set: an incident with no error code carries none.
+		if sp.ErrorCode != "" {
+			row["errorCode"] = sp.ErrorCode
+		}
+		// Only where set: the incident of a job's failure names the job.
+		if sp.Job != "" {
+			row["job"] = sp.Job
+		}
+		out = append(out, row)
 	}
 	return &map[string]any{
 		"incidents": out,
+		"total":     total,
+		"offset":    a.Offset,
+		"client":    a.Client,
 		// Echoed for the same reason `list_proposals` echoes its states: what
 		// the server understood is cheaper to render than what the request
 		// hoped it would.
@@ -565,6 +688,12 @@ func getIncident(ctx context.Context, ops agenticOps, a *AgenticAction, phi audi
 	if err != nil {
 		var missing *audit.ErrNoIncident
 		if errors.As(err, &missing) {
+			// **An incident the retention sweep deleted is said to be purged**,
+			// so a link to it (a proposal's trigger, a later incident's account)
+			// lands on a page that says what became of it, not on a failure.
+			if p := purgedOf(ctx, ops, []string{a.IncidentId}); len(p) == 1 {
+				return nil, http.StatusGone, errors.New(p[0].Sentence())
+			}
 			return nil, http.StatusNotFound, err
 		}
 		return nil, incidentErrorCode(err), err
@@ -601,6 +730,69 @@ func getIncident(ctx context.Context, ops agenticOps, a *AgenticAction, phi audi
 	row := incidentRow(inc.IncidentSummary)
 	row["hypotheses"] = hs
 
+	// The inputs registered under the incident's session: each file key and
+	// whether it is a file or a domain table, which is what the Pipeline Status
+	// screen finds runs by. **Not a failure of the screen when it cannot be
+	// read**, on the summary's argument below: the incident is shown with an
+	// empty list and the reason is logged.
+	inputs := []map[string]any{}
+	if ins, err := ops.IncidentInputs(ctx, inc.SessionId); err == nil {
+		for _, in := range ins {
+			inputs = append(inputs, map[string]any{"fileKey": in.FileKey, "sourceType": in.SourceType})
+		}
+	} else {
+		log.Printf("while reading the inputs of incident %s: %v", a.IncidentId, err)
+	}
+	row["inputs"] = inputs
+
+	// A feed incident's summary, rendered by a fixed template from the
+	// incident's findings, the feed's declaration and the readings above.
+	// **A summary that cannot be rendered is not a failure of the screen**, on
+	// the transitions' argument below: the incident is shown without it, and
+	// the reason travels so the screen can say why rather than show a blank.
+	// A run incident has no summary and carries neither field.
+	if feedsummary.IsFeedIncident(inc.Locus) {
+		if s, err := ops.FeedIncidentSummary(ctx, inc); err == nil {
+			row["summary"] = map[string]any{
+				"text":       s.Text,
+				"renderedBy": s.RenderedBy,
+				"violations": nonEmptyStrings(s.Violations),
+			}
+		} else {
+			log.Printf("while summarising feed incident %s: %v", a.IncidentId, err)
+			row["summaryError"] = err.Error()
+		}
+		// The condition the incident stands for, read live: its deliveries and
+		// the incident each is placed in, how it ends, and the previous incident
+		// at the locus with its verdict. Live rather than from the basis,
+		// because the basis is the condition as known when the incident was
+		// raised and is never updated: later deliveries join without a record,
+		// and a previous condition's incident it said was not yet written may
+		// be written now. Not a failure of the screen when it cannot be read,
+		// on the summary's argument.
+		if c, why, err := ops.IncidentCondition(ctx, inc); err != nil {
+			log.Printf("while reading the condition of feed incident %s: %v", a.IncidentId, err)
+			row["conditionError"] = err.Error()
+		} else if c != nil {
+			row["condition"] = conditionPayload(c)
+		} else {
+			row["conditionNote"] = why
+		}
+	} else {
+		// A run incident's error code, its run's codes with their stored rows,
+		// and its run condition, read live, on the feed condition's argument:
+		// later runs join without a record. **Never a message**: a message's
+		// tail can carry a record's values, and the session's Process Errors
+		// rows hold the text. Not a failure of the screen when it cannot be
+		// read.
+		if d, err := ops.RunIncident(ctx, inc); err != nil {
+			log.Printf("while reading the run condition of incident %s: %v", a.IncidentId, err)
+			row["runConditionError"] = err.Error()
+		} else if d != nil {
+			addRunIncident(row, d)
+		}
+	}
+
 	// How it got here. **A read failure here is not a failure of the
 	// screen**: jetsapi.incident_event arrived after
 	// jetsapi.incident, so a database migrated between the two has the incident and not its
@@ -628,6 +820,26 @@ func getIncident(ctx context.Context, ops agenticOps, a *AgenticAction, phi audi
 				// rather than by the row.
 				"rationale": t.Rationale,
 			})
+		}
+		// The incidents its account names that have been purged: an incident
+		// raised after a person's verdict names the judged one, which the
+		// retention sweep deletes once no session it stood for is held. Only
+		// where there is one, so an incident's page is otherwise as it was.
+		var named []string
+		for _, t := range ts {
+			for _, id := range retention.IncidentIdsIn(t.Rationale) {
+				if id != a.IncidentId && !slices.Contains(named, id) {
+					named = append(named, id)
+				}
+			}
+		}
+		if purged := purgedOf(ctx, ops, named); len(purged) > 0 {
+			list := make([]map[string]any, 0, len(purged))
+			for _, p := range purged {
+				list = append(list, map[string]any{"incidentId": p.IncidentId, "sessionId": p.SessionId,
+					"deleted": p.Deleted, "sentence": p.Sentence()})
+			}
+			row["purgedIncidents"] = list
 		}
 	} else {
 		log.Printf("while reading the transitions of incident %s: %v", a.IncidentId, err)
@@ -854,8 +1066,8 @@ func incidentErrorCode(err error) int {
 // rather than null. A terminal state and an unknown one both produce it, and a
 // client that has to distinguish `null` from `[]` before rendering a button row
 // is a client with an avoidable branch in it.
-func transitionsOrEmpty(state string) []string {
-	if t := audit.Transitions(state); t != nil {
+func transitionsOrEmpty(state string, decidedWithoutRun bool) []string {
+	if t := audit.ProposalTransitions(state, decidedWithoutRun); t != nil {
 		return t
 	}
 	return []string{}

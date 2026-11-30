@@ -1,9 +1,12 @@
 package compute_pipes
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"strings"
 
 	"github.com/artisoft-io/jetstore/jets/jetrules/rete"
 	"github.com/artisoft-io/jetstore/jets/utils"
@@ -25,6 +28,33 @@ type MapRecordTransformationPipe struct {
 	sourcePeriodType    string
 	doneCh              chan struct{}
 	builderContext      *BuilderContext
+	// span tracks the dates of map_record_config.calculate_span_of; nil when
+	// the step names no span column.
+	span *spanTracker
+	// window is map_record_config.retain_window; nil when the step names none.
+	window *retainWindow
+}
+
+// mapRecordErrorPrefix starts every message map_record writes to its error
+// channel, so a stored row says which operator wrote it whatever the column
+// evaluator's own message is.
+const mapRecordErrorPrefix = "map_record: "
+
+// mapRecordErrorMessage is the message map_record stores for a column
+// evaluator's error: the error's own text, after mapRecordErrorPrefix. A map
+// column's rejection names the output column as well as its position. The
+// evaluators are shared with other operators, which keep writing their errors
+// as they always have, so the prefix and the name are added here and not where
+// the errors are made.
+func mapRecordErrorMessage(err error) string {
+	msg := err.Error()
+	if mce, ok := err.(*mappingColumnError); ok {
+		msg = mce.namedMessage()
+	}
+	if strings.HasPrefix(msg, mapRecordErrorPrefix) {
+		return msg
+	}
+	return mapRecordErrorPrefix + msg
 }
 
 // Implementing interface PipeTransformationEvaluator
@@ -67,22 +97,7 @@ func (ctx *MapRecordTransformationPipe) Apply(input *[]any) error {
 		err := ctx.columnEvaluators[i].Update(currentValues, input)
 		if err != nil {
 			hadError = true
-			ctx.errorCount++
-			switch {
-			case ctx.errorCount <= ctx.maxErrorCount:
-				log.Printf("mapping error: %s", err.Error())
-				if ctx.errorOutputCh != nil {
-					peRow := ctx.builderContext.NewProcessError("map_record")
-					peRow.ErrorMessage = err.Error()
-					peRow.write2Chan(ctx.errorOutputCh, ctx.doneCh)
-				}
-			case ctx.errorCount == ctx.maxErrorCount+1:
-				log.Printf("map_record: reached max_error_count (%d), stop reporting errors", ctx.maxErrorCount)
-			default:
-				if ctx.spec.MapRecordConfig != nil && ctx.spec.MapRecordConfig.IsDebug {
-					log.Printf("mapping error: %s", err.Error())
-				}
-			}
+			ctx.reportRowError("", mapRecordErrorMessage(err))
 			if ctx.onError == OnErrorFail {
 				return fmt.Errorf("error while applying column transformation: %v", err)
 			}
@@ -111,6 +126,15 @@ func (ctx *MapRecordTransformationPipe) Apply(input *[]any) error {
 		}
 	}
 
+	// The span observes the record as delivered, then the retain window
+	// decides whether it goes on.
+	if ctx.span != nil {
+		ctx.span.observe(*currentValues)
+	}
+	if ctx.window != nil && !ctx.window.decide(*currentValues) {
+		return nil
+	}
+
 	var outBytes []byte
 	// Debug logging of output record
 	if ctx.spec.MapRecordConfig != nil && ctx.spec.MapRecordConfig.IsDebug {
@@ -133,7 +157,44 @@ func (ctx *MapRecordTransformationPipe) Apply(input *[]any) error {
 	return nil
 }
 
+// reportRowError writes a row error to the error channel, when there is one, and
+// logs it, up to max_error_count. It is the sink of the column evaluators' row
+// issues (see column_evaluators_row_issues.go), which take no on_error policy: the
+// record was evaluated, so it goes on.
+func (ctx *MapRecordTransformationPipe) reportRowError(inputColumn, msg string) {
+	ctx.errorCount++
+	switch {
+	case ctx.errorCount <= ctx.maxErrorCount:
+		log.Printf("mapping error: %s", msg)
+		if ctx.errorOutputCh != nil {
+			peRow := ctx.builderContext.NewProcessError("map_record")
+			peRow.ErrorMessage = msg
+			if len(inputColumn) > 0 {
+				peRow.InputColumn = sql.NullString{String: inputColumn, Valid: true}
+			}
+			peRow.write2Chan(ctx.errorOutputCh, ctx.doneCh)
+		}
+	case ctx.errorCount == ctx.maxErrorCount+1:
+		log.Printf("map_record: reached max_error_count (%d), stop reporting errors", ctx.maxErrorCount)
+	default:
+		if ctx.spec.MapRecordConfig != nil && ctx.spec.MapRecordConfig.IsDebug {
+			log.Printf("mapping error: %s", msg)
+		}
+	}
+}
+
+// reportRowIssue is reportRowError for a column evaluator's row issue.
+func (ctx *MapRecordTransformationPipe) reportRowIssue(inputColumn, msg string) {
+	ctx.reportRowError(inputColumn, mapRecordErrorMessage(errors.New(msg)))
+}
+
 func (ctx *MapRecordTransformationPipe) Done() error {
+	if ctx.span != nil && ctx.builderContext != nil && ctx.builderContext.chResults != nil {
+		ctx.builderContext.chResults.InputSpan.merge(ctx.span)
+	}
+	if ctx.window != nil && ctx.builderContext != nil && ctx.builderContext.chResults != nil {
+		ctx.builderContext.chResults.RetainWindow.merge(ctx.window)
+	}
 	return nil
 }
 
@@ -267,8 +328,25 @@ func (ctx *BuilderContext) NewMapRecordTransformationPipe(source *InputChannel, 
 			maxErrorCount = config.MaxErrorCount
 		}
 	}
+	var span *spanTracker
+	if config != nil && config.CalculateSpanOf != "" {
+		pos, ok := (*outputCh.Columns)[config.CalculateSpanOf]
+		if !ok {
+			return nil, fmt.Errorf("error: map_record_config calculate_span_of '%s' is not a column of output channel '%s'",
+				config.CalculateSpanOf, outputCh.Name)
+		}
+		span = &spanTracker{column: config.CalculateSpanOf, pos: pos}
+	}
+	var window *retainWindow
+	if config != nil && config.RetainWindow != nil {
+		if window, err = newRetainWindow(config.RetainWindow, outputCh, ctx.env); err != nil {
+			return nil, err
+		}
+	}
 	currentSourcePeriod, sourcePeriodType := GetCurrentSourcePeriod(ctx.env)
-	return &MapRecordTransformationPipe{
+	pipe := &MapRecordTransformationPipe{
+		span:                span,
+		window:              window,
 		source:              source,
 		outputCh:            outputCh,
 		columnEvaluators:    columnEvaluators,
@@ -280,5 +358,11 @@ func (ctx *BuilderContext) NewMapRecordTransformationPipe(source *InputChannel, 
 		doneCh:              ctx.done,
 		errorOutputCh:       errorOutputCh,
 		builderContext:      ctx,
-	}, nil
+	}
+	// A record too short to have a key column is a row issue, written to the
+	// error channel (see column_evaluators_row_issues.go).
+	for _, ce := range columnEvaluators {
+		reportRowIssuesTo(ce, pipe.reportRowIssue)
+	}
+	return pipe, nil
 }

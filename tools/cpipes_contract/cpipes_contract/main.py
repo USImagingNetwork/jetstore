@@ -9,7 +9,13 @@ from pathlib import Path
 from . import aliases
 from . import corpus as corpus_mod
 from . import harness as harness_mod
-from .check import check, check_citations, check_exemplars, unfilled_report
+from .check import (
+    check,
+    check_citations,
+    check_exemplars,
+    check_prose_citations,
+    unfilled_report,
+)
 from .matrix_schema import Matrix
 
 DEFAULT_MATRIX = Path(__file__).resolve().parent.parent / "matrix"
@@ -46,8 +52,9 @@ def main(argv: list[str] | None = None) -> int:
 
     relocate_cmd = sub.add_parser(
         "relocate",
-        help="carry each citation --code rejects to where its line went, read from "
-        "the cited file's git history; never touches a review stamp",
+        help="carry each citation --code rejects, and every file:line in notes and "
+        "description, to where its line went, followed through the cited file's git "
+        "history from the commit that wrote it; never touches a review stamp",
     )
     relocate_cmd.add_argument("--matrix", type=Path, default=DEFAULT_MATRIX)
     relocate_cmd.add_argument(
@@ -57,6 +64,12 @@ def main(argv: list[str] | None = None) -> int:
         "--apply",
         action="store_true",
         help="write the carried citations back onto the rows",
+    )
+    relocate_cmd.add_argument(
+        "--all",
+        action="store_true",
+        help="carry every citation, not only the rejected ones, and report each "
+        "whose line is not where its history says it went",
     )
 
     corpus_cmd = sub.add_parser(
@@ -140,10 +153,22 @@ def main(argv: list[str] | None = None) -> int:
     )
     generate_cmd.add_argument("--matrix", type=Path, default=DEFAULT_MATRIX)
     generate_cmd.add_argument(
-        "--out",
+        "--model",
         type=Path,
         default=DEFAULT_MATRIX.parent / "cpipes_model.py",
-        help="destination of the generated model",
+        help="the model whose hand-written regions are carried, and the default "
+        "destination",
+    )
+    generate_cmd.add_argument(
+        "--out",
+        type=Path,
+        default=None,
+        help="destination of the generated model (default: --model)",
+    )
+    generate_cmd.add_argument(
+        "--check",
+        action="store_true",
+        help="write nothing; exit 1 when --model is not what the matrix generates",
     )
 
     stamp_cmd.add_argument("--matrix", type=Path, default=DEFAULT_MATRIX)
@@ -455,6 +480,12 @@ def main(argv: list[str] | None = None) -> int:
             if args.project and not findings:
                 from .project import project as project_template
 
+                # A retired template's documents are on `RetiredAssets`, and the
+                # destination is the asset directory: writing them there would put
+                # back files an install refuses to run beside.
+                if tpl.retired:
+                    print(f"  {path.name}: retired ({tpl.retired}); not projected")
+                    continue
                 beside = path.with_name(path.name.replace(".template.json", ".bindings.json"))
                 if not beside.exists():
                     print(f"  {path.name}: no bindings; not projected")
@@ -514,7 +545,7 @@ def main(argv: list[str] | None = None) -> int:
 
         from .fragments import (
             check_against_matrix,
-            criterion_24,
+            thin_types_kept_whole,
             curate,
             extract,
             recovered_parts,
@@ -545,10 +576,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"FINDING recovered source unreadable - {finding}", file=sys.stderr)
 
         kept, stats = curate(parts)
-        # Criterion 24 is about what the curation *dropped* from the corpus, so it is
+        # The thin-type rule is about what the curation *dropped* from the corpus, so it is
         # checked before recovered parts are added: an addition is not a loss, and
         # comparing after would report a gain as a violation.
-        thin_lost = criterion_24(parts, kept, args.matrix / "types.csv")
+        thin_lost = thin_types_kept_whole(parts, kept, args.matrix / "types.csv")
 
         # Recovered parts join the *curated* library, not the extraction: library.jsonl
         # stays a faithful record of the live corpus, while the consumable library gets
@@ -679,6 +710,7 @@ def main(argv: list[str] | None = None) -> int:
     unchecked: list[str] = []
     if args.code is not None:
         problems += check_citations(matrix, args.code, args.corpus, unchecked)
+        problems += check_prose_citations(matrix, args.code)
     if unchecked:
         print(
             f"note: {len(unchecked)} citation(s) into workspaces/ not checked: "
@@ -769,29 +801,50 @@ def _stamp(args, matrix: Matrix) -> int:
 
 def _relocate(args, matrix: Matrix) -> int:
     """Report, and under --apply write, the citations whose lines moved. Exits
-    non-zero while any rejected citation is left that could not be carried."""
+    non-zero while any rejected citation is left that could not be carried, and
+    under --all while any accepted citation is not where its history says it went."""
     from . import relocate as relocate_mod
 
-    moves = relocate_mod.relocate(matrix, args.code)
+    moves = relocate_mod.relocate(matrix, args.code, args.matrix, all_citations=args.all)
+    prose = relocate_mod.relocate_prose(matrix, args.code, args.matrix)
     carried = [m for m in moves if m.new is not None]
-    stuck = [m for m in moves if m.new is None]
+    stuck = [m for m in moves if m.new is None and m.rejected]
+    unverified = [m for m in moves if m.new is None and not m.rejected]
+    misplaced = [m for m in carried if not m.rejected]
+    prose_carried = [m for m in prose if m.new is not None]
+    prose_stuck = [m for m in prose if m.new is None]
     for m in carried:
-        print(f"  {m.where}: {m.old} -> {m.new} (read at {m.reason})")
+        label = "MISPLACED " if not m.rejected else "  "
+        print(f"{label}{m.where}: {m.old} -> {m.new} (written at {m.reason})")
+    for m in prose_carried:
+        print(f"  {m.where} {m.column}: {m.old} -> {m.new} (written at {m.reason})")
     for m in stuck:
         print(f"STUCK {m.where}: {m.old}: {m.reason}", file=sys.stderr)
+    for m in prose_stuck:
+        print(f"STUCK {m.where} {m.column}: {m.old}: {m.reason}", file=sys.stderr)
+    for m in unverified:
+        print(f"  unverified {m.where}: {m.old}: {m.reason}")
     lapsed = sum(1 for m in carried if m.reviewed)
     print(
-        f"{len(carried)} citation(s) carried, {len(stuck)} left for a reader; "
+        f"{len(carried)} citation(s) carried ({len(misplaced)} that --code accepts "
+        f"on a line they were not written for), {len(stuck)} left for a reader; "
         f"{lapsed} of the carried are on reviewed rows"
+        + (f"; {len(unverified)} accepted citation(s) whose history could not be followed"
+           if args.all else "")
     )
-    if args.apply and carried:
+    print(
+        f"{len(prose_carried)} line reference(s) in notes or description carried, "
+        f"{len(prose_stuck)} left for a reader; prose is outside the review stamp"
+    )
+    if args.apply and (carried or prose_carried):
         relocate_mod.apply(moves)
+        relocate_mod.apply_prose(prose)
         matrix.save(args.matrix)
         print(
             f"applied to {args.matrix}; the {lapsed} reviewed row(s) now read "
             "\"changed since it was reviewed\" until re-approved with `stamp --restamp`"
         )
-    return 1 if stuck else 0
+    return 1 if stuck or misplaced or prose_stuck or prose_carried else 0
 
 
 def _harness(args, matrix: Matrix) -> int:

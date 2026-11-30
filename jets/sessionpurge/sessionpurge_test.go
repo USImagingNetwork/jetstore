@@ -1,7 +1,7 @@
 package sessionpurge
 
 // Tests against a real PostgreSQL, skipped unless JETS_TEST_DSN names one; each
-// rebuilds the database srg_sessionpurge. See jets/sessionpurge/purgetest for how
+// rebuilds the database sessionpurge_test. See jets/sessionpurge/purgetest for how
 // to run them.
 
 import (
@@ -17,11 +17,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/artisoft-io/jetstore/jets/agentic/audit"
 	"github.com/artisoft-io/jetstore/jets/sessionpurge/purgetest"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-const testDB = "srg_sessionpurge"
+const testDB = "sessionpurge_test"
 
 var ctx = context.Background()
 
@@ -133,15 +134,22 @@ func TestStatusColumnsAgree(t *testing.T) {
 // another session is untouched.
 func TestExecuteDeletesEverywhere(t *testing.T) {
 	pool := purgetest.DB(t, testDB)
+	// The agentic tables, for jetsapi.run_finding, the one of them keyed by
+	// session_id and deleted with the session.
+	if err := audit.InstallSchema(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
 	keys := purgetest.Seed(t, pool, purgetest.Session{ID: "s1", Client: "c1", Registered: true,
 		LastUpdate: days(200), DomainTables: []string{"DomainA", "Domain B"}, Runs: []string{"completed", "failed"}})
 	purgetest.Seed(t, pool, purgetest.Session{ID: "s2", Client: "c1", Registered: true, DomainTables: []string{"DomainA"}})
 	seedCpipes(t, pool, "s1", keys[0])
 	seedCpipes(t, pool, "s2", 0)
+	seedRunFindings(t, pool, "s1")
+	seedRunFindings(t, pool, "s2")
 	before := purgetest.SessionRows(t, pool, "s1")
 	for _, table := range []string{"public.DomainA", "public.Domain B", "jetsapi.input_registry", "jetsapi.input_loader_status",
 		"jetsapi.session_registry", "jetsapi.pipeline_execution_status", "jetsapi.pipeline_coordinator_map",
-		"jetsapi.cpipes_execution_status", "jetsapi.cpipes_execution_status_details"} {
+		"jetsapi.cpipes_execution_status", "jetsapi.cpipes_execution_status_details", "jetsapi.run_finding"} {
 		if before[table] == 0 {
 			t.Fatalf("seed wrote no %s row for s1: %v", table, before)
 		}
@@ -162,6 +170,17 @@ func TestExecuteDeletesEverywhere(t *testing.T) {
 	for table, n := range before {
 		// Domain tables are reported by their input_registry name, unqualified.
 		table = strings.TrimPrefix(table, "public.")
+		if table == registryTable {
+			// Marked, not deleted, and kept.
+			if report.Marked[table] != n || report.Rows[table] != 0 {
+				t.Errorf("report says %d rows marked and %d deleted in %s, the seed wrote %d",
+					report.Marked[table], report.Rows[table], table, n)
+			}
+			if m := purgetest.MarkedRows(t, pool, "s1"); m != n {
+				t.Errorf("%d input_registry rows of s1 marked deleted, want %d", m, n)
+			}
+			continue
+		}
 		if report.Rows[table] != n {
 			t.Errorf("report says %d rows from %s, the seed wrote %d", report.Rows[table], table, n)
 		}
@@ -194,6 +213,17 @@ func TestExecuteDeletesEverywhere(t *testing.T) {
 	if d := deletion(t, pool, "s1"); d == nil || d.Status != StatusDone || !d.Completed || d.Error != nil {
 		t.Errorf("deletion row %+v, want done with completed_at and no error", d)
 	}
+}
+
+// seedRunFindings writes three of the verdicts shadow triage stores for a run:
+// a locus with no code, the per-record locus as a whole, and one code there.
+func seedRunFindings(t *testing.T, pool *pgxpool.Pool, id string) {
+	t.Helper()
+	purgetest.Exec(t, pool, `INSERT INTO jetsapi.run_finding
+		(session_id, locus, error_code, verdict, stored_rows, classifier_ref, classified_at) VALUES
+		($1, 'worker_failed', '', 'present', NULL, 'triage@1', now()),
+		($1, 'per_record_failures_reported', '', 'present', NULL, 'triage@1', now()),
+		($1, 'per_record_failures_reported', 'map_record: error mapping column', 'present', 3, 'triage@1', now())`, id)
 }
 
 // seedCpipes writes the two cpipes run tables' rows of a session: one
@@ -234,8 +264,12 @@ func TestSessionRegistryDeletedLast(t *testing.T) {
 	if last != "jetsapi.session_registry" {
 		t.Errorf("the last delete was from %s, want jetsapi.session_registry", last)
 	}
-	if n := count(t, pool, `SELECT count(DISTINCT tbl) FROM public.delete_log`); n != int64(len(tables)) {
-		t.Errorf("deletes logged from %d tables, want %d", n, len(tables))
+	// Every table but input_registry, whose rows are marked deleted.
+	if n := count(t, pool, `SELECT count(DISTINCT tbl) FROM public.delete_log`); n != int64(len(tables)-1) {
+		t.Errorf("deletes logged from %d tables, want %d", n, len(tables)-1)
+	}
+	if n := count(t, pool, `SELECT count(*) FROM public.delete_log WHERE tbl = 'jetsapi.input_registry'`); n != 0 {
+		t.Errorf("%d input_registry rows deleted, want them marked", n)
 	}
 }
 
@@ -425,7 +459,7 @@ func TestCoordinatorRequestWithLiveSessionKept(t *testing.T) {
 	pool := purgetest.DB(t, testDB)
 	purgetest.Seed(t, pool, purgetest.Session{ID: "old", Client: "c1", Registered: true, LastUpdate: days(200)})
 	purgetest.Seed(t, pool, purgetest.Session{ID: "live", Client: "c1", Registered: true})
-	purgetest.Exec(t, pool, `INSERT INTO jetsapi.pipeline_coordinator_map (request_id, nbr_tasks) VALUES ('req-mixed', 2);
+	purgetest.Exec(t, pool, `INSERT INTO jetsapi.pipeline_coordinator_map (request_id, status, nbr_tasks) VALUES ('req-mixed', 'in_progress', 2);
 		INSERT INTO jetsapi.pipeline_coordinator_map_items (request_id, session_id) VALUES ('req-mixed', 'old'), ('req-mixed', 'live');
 		INSERT INTO jetsapi.pipeline_coordinator_lock (request_id, session_id) VALUES ('req-mixed', 'live')`)
 	liveBefore := purgetest.SessionRows(t, pool, "live")
@@ -559,6 +593,10 @@ func TestCandidates(t *testing.T) {
 	purgetest.Exec(t, pool, `UPDATE jetsapi.pipeline_execution_status SET last_update = now() WHERE session_id = 'orph-recent'`)
 	purgetest.Seed(t, pool, purgetest.Session{ID: "orph-queued", Client: "c1", LastUpdate: old})
 	queue(t, pool, Request{SessionID: "orph-queued", Client: "c1", Reason: ReasonOrphan, RequestedBy: RequestedByPurge})
+	// An S3 event that registered nothing has no session: it is no candidate,
+	// and does not fail the read.
+	purgetest.Exec(t, pool, `INSERT INTO jetsapi.s3_object_event (file_key, sequencer, status, started_at)
+		VALUES ('client=c1/no_session.csv', '0001', 'done', now() - interval '100 days')`)
 
 	before := days(30)
 	ret, err := RetentionCandidates(ctx, pool, before)
@@ -603,7 +641,7 @@ func TestOrphanCandidatesReachM3(t *testing.T) {
 		for _, stmt := range []string{
 			`INSERT INTO jetsapi.session_reservation (session_id) VALUES ($1)`,
 			`INSERT INTO jetsapi.pipeline_lock (state_machine_name, session_id) VALUES ('sm-' || $1, $1)`,
-			`INSERT INTO jetsapi.pipeline_coordinator_map (request_id) VALUES ('req-' || $1)`,
+			`INSERT INTO jetsapi.pipeline_coordinator_map (request_id, status) VALUES ('req-' || $1, 'in_progress')`,
 			`INSERT INTO jetsapi.pipeline_coordinator_map_items (request_id, session_id) VALUES ('req-' || $1, $1)`,
 			`INSERT INTO jetsapi.pipeline_coordinator_lock (request_id, session_id) VALUES ('req-' || $1, $1)`,
 		} {

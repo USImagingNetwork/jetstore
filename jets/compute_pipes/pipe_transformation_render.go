@@ -9,17 +9,17 @@ package compute_pipes
 // The briefing this operator generalises is rendered today *inside* the jetrules
 // column encoder, from `extractAsEntity`'s map, when a `column_encodings` entry
 // names `entity_encoding: "briefing_prose"` (`EncodeColumnData`,
-// `jets/compute_pipes/jetrules_extract_entity.go:15`, the arm at `:25`). An
+// `jets/compute_pipes/jetrules_extract_entity.go`, its `briefing_prose` arm). An
 // operator cannot hang there: what crosses a channel is a record -- a `[]any` of
 // column values -- and the RDF session that map was walked from is gone by the
 // time any downstream operator sees anything. So the input is the **serialised
 // entity as a column**, decoded back to a `map[string]any`.
 //
 // Decoding costs nothing, because the renderer already accepts decoded
-// documents: `scalar`'s doc block names the shape explicitly -- *"From a decoded
-// json or toon document every number is a float64 and every date is text"*
-// (`scalar`, `jets/agentic/template/value.go:22`) -- and `asInt` truncates a
-// float for the same reason. **The consequence worth stating is that this
+// documents: `scalar` delegates to `briefing.ValueText`, whose doc block says
+// *"From a decoded json or toon document every number is a float64 and every date
+// is text"* (`ValueText`, `jets/agentic/briefing/value.go`) -- and `asInt` truncates
+// a float for the same reason. **The consequence worth stating is that this
 // operator and the infer operator have the same input contract**: one channel,
 // one column, one serialised entity. That is what lets two pipeline versions
 // differ in their operator block and in nothing else.
@@ -54,10 +54,10 @@ package compute_pipes
 //
 // **A violation fails the row, and that is a decision.** The
 // engine returns `(string, []Violation)` and leaves the cost to the caller
-// (`Violation`, `jets/agentic/template/render.go:9`). Failing the row is chosen
+// (`Violation`, `jets/agentic/template/render.go`). Failing the row is chosen
 // over writing the column and reporting separately for `prose.Render`'s own
 // reason: *"prose delivered without its notice is the one output worse than no
-// output"* (`Render`, `jets/agentic/briefing/prose/prose.go:148`), and a partial
+// output"* (`Render`, `jets/agentic/briefing/prose/prose.go`), and a partial
 // briefing reaching a representative is the case that argument is about. The
 // third option -- write the rendered text anyway and report beside it -- is the
 // only one under which an artefact its author declared invalid reaches a reader,
@@ -94,7 +94,7 @@ import (
 const (
 	// RenderOperatorType is the operator's type as the configuration spells it.
 	// It is the token `render` rather than `template` because `template` is
-	// already taken by gap 20's *configuration* templates
+	// already taken by the cpipes contract's *configuration* templates
 	// (`tools/cpipes_contract/templates/`), and a reader meeting
 	// `"type": "template"` in a `pipes_config` would have no way to tell which
 	// sense was meant. The operator *renders*; what it
@@ -223,7 +223,7 @@ func (ctx *RenderTransformationPipe) documentOf(input *[]any) (map[string]any, e
 // decodeRenderJson reads a json document. The type assertion is the whole of the
 // check: a json array or a bare scalar parses perfectly well and is not a
 // document, and the engine's `asNode` refuses anything but a `map[string]any`
-// (`asNode`, `jets/agentic/template/value.go:148`) -- so catching it here is what
+// (`asNode`, `jets/agentic/template/value.go`) -- so catching it here is what
 // turns *every path resolved to nothing* into a diagnosis.
 func decodeRenderJson(column string) func(string) (map[string]any, error) {
 	return func(text string) (map[string]any, error) {
@@ -291,7 +291,7 @@ func (ctx *RenderTransformationPipe) failedRecord(input *[]any, err error) error
 // three violations spends three of the budget -- which is `map_record`'s
 // behaviour too, its own count being per column evaluator rather than per record
 // (`MapRecordTransformationPipe.Apply`,
-// `jets/compute_pipes/pipe_transformation_map_record.go:70`). It is a cap on what
+// `jets/compute_pipes/pipe_transformation_map_record.go:98`). It is a cap on what
 // reaches the error channel and on nothing else.
 //
 // The returned error is the one to fail the pipeline with, already carrying the
@@ -323,7 +323,7 @@ func (ctx *RenderTransformationPipe) reportError(input *[]any, err error) error 
 //
 // It returns a non-nil error only for `on_error: fail`, which is `map_record`'s
 // shape (`MapRecordTransformationPipe.Apply`,
-// `jets/compute_pipes/pipe_transformation_map_record.go:86`) rather than the
+// `jets/compute_pipes/pipe_transformation_map_record.go:115`) rather than the
 // infer operators' -- this operator is synchronous, so failing the pipeline is
 // returning an error from Apply rather than interrupting a pool.
 func (ctx *RenderTransformationPipe) applyOnError(input *[]any, err error) error {
@@ -540,8 +540,8 @@ func resolveRenderTemplate(cpConfig *ComputePipesConfig, config *RenderSpec) (*t
 // validateTextTemplates compiles every declared document at startup, whether or
 // not a step names it.
 //
-// **The operator alone would leave a hole and it is the hole criterion 84 would
-// be graded through.** `resolveRenderTemplate` compiles the one document its
+// **The operator alone would leave a hole, and it is the one a template failing
+// only at run time would get through.** `resolveRenderTemplate` compiles the one document its
 // step names, so a second entry of `text_templates` carrying an unclosed `each`
 // or a mistyped construct sits in the configuration unexamined -- until somebody
 // points a step at it, which is a different day and a different pull request.
@@ -590,7 +590,7 @@ func renderTemplateKeys(cpConfig *ComputePipesConfig) string {
 // **It is derived from the channel rather than declared, and `input_encoding` is
 // an override rather than the answer.** The column the operator reads was
 // written by a `column_encodings` entry on the channel spec
-// (`ColumnEncodingSpec`, `jets/compute_pipes/pipes_model.go:294`), which already
+// (`ColumnEncodingSpec`, `jets/compute_pipes/pipesmodel/model.go`), which already
 // says whether it is json or toon -- so asking an author to repeat it is asking
 // for two declarations that can disagree. Where the spec says nothing (a column
 // arriving from a file, or from a `map_record`) the override is how an author

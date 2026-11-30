@@ -6,11 +6,15 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/artisoft-io/jetstore/jets/agentic/feedprofile"
 	"github.com/artisoft-io/jetstore/jets/agentic/observe"
+	"github.com/artisoft-io/jetstore/jets/errorcode"
 )
 
-// The nine predicates. Each is a method on Classifier returning exactly one
-// Finding, and Classify calls all nine in section 9.4's order.
+// The nine predicates over the execution record, the two over a feed's
+// deliveries, the one over a job's row, and the one over a run's main input.
+// Each is a method on Classifier returning exactly one Finding, and
+// Classify calls all thirteen in Loci's order.
 //
 // # What each can and cannot distinguish is in the code rather than beside it
 //
@@ -60,8 +64,8 @@ func Default() Classifier {
 // Ref is the classifier_ref written on every finding.
 func (c Classifier) Ref() string { return fmt.Sprintf("triage@%d", c.Generation) }
 
-// Classify returns one Finding per locus, in section 9.4's order, always nine
-// of them. See the package comment for why it does not return only the hits.
+// Classify returns one Finding per locus, in Loci's order, always thirteen of
+// them. See the package comment for why it does not return only the hits.
 func (c Classifier) Classify(ev *Evidence) *Report {
 	r := &Report{SessionId: ev.SessionId}
 	r.Findings = []Finding{
@@ -74,7 +78,14 @@ func (c Classifier) Classify(ev *Evidence) *Report {
 		c.perRecordFailuresReported(ev),
 		c.perRecordFailuresUnreportable(ev),
 		c.writtenNotArrived(ev),
+		c.deliveryOverdue(ev),
+		c.deliveryDepartsProfile(ev),
+		c.jobFailed(ev),
+		c.mainInputEmpty(ev),
 	}
+	ev.judgeEmptyInput(r.Findings)
+	ev.judgeDeletedRun(r.Findings)
+	r.Job = ev.judgeJobRow(r.Findings)
 	for i := range r.Findings {
 		r.Findings[i].SessionId = ev.SessionId
 		r.Findings[i].ClassifierRef = c.Ref()
@@ -123,7 +134,8 @@ func (c Classifier) runNotStarted(ev *Evidence) Finding {
 		return notEvaluable(locus,
 			fmt.Sprintf("no pipeline_execution_status row for session %q. The header is this locus's only "+
 				"evidence, and its absence is two things the record does not separate: a run that was "+
-				"never submitted, and a run whose header the six-month purge has taken", ev.SessionId))
+				"never submitted, and a run whose header is gone: archived when its session was deleted and "+
+				"aged out of the archive, or deleted at six months by the purge before the session purge", ev.SessionId))
 	}
 	rows := ev.workerRows()
 	if !ev.Header.Terminal() {
@@ -180,8 +192,20 @@ func (c Classifier) runNotStarted(ev *Evidence) Finding {
 //
 // Row 2's *cannot see* is that this is indistinguishable from three other
 // things — a conditional step skipped by its `when`, a step not in this version
-// of the config, and a step whose label collides with another's — and that the
-// record makes the second uncheckable because no run names a workspace version.
+// of the config, and a step whose label collides with another's. The run's
+// header carries workspace_version, stamped when the run is inserted, but it
+// is a marker of the whole workspace rather than of the configuration this
+// step is in, and the baseline does not compare it, so the second is not told
+// apart here.
+//
+// **The baseline is the run's own source's.** A process whose runs read two
+// vendors' files runs on two sources, and a step only one vendor's files reach
+// is not one the other's runs were expected to have; Gather reads the baseline
+// for the header's Source, and the match below asks for it. **And a step the
+// source stopped running leaves it**: a step is expected only if it also ran on
+// at least one of the source's last MinPriorRuns runs in the window, so a step
+// that stops for good is reported on at most MinPriorRuns runs after it
+// stopped, and a person's verdict on the first says whether that was intended.
 //
 // **The confounder vocabulary has no member for that**. Its fourteen
 // members were derived for detection, step_label_ambiguous covers the third of
@@ -213,13 +237,25 @@ func (c Classifier) stepNeverStarted(ev *Evidence) Finding {
 	}
 	var missing []observe.StepBaseline
 	var considered int
+	var retired []string
 	for i := range ev.Prior.Baselines {
 		b := &ev.Prior.Baselines[i]
 		if b.Client != ev.Header.Client || b.ProcessName != ev.Header.ProcessName ||
-			b.MainObjectType != ev.Header.MainObjectType {
+			b.MainObjectType != ev.Header.MainObjectType || b.Source != ev.Header.Source {
 			continue
 		}
 		if b.Runs < c.MinPriorRuns {
+			continue
+		}
+		if ev.Prior.RecentRead && b.Recent == 0 {
+			// It ran on enough runs of the window, and on none of the source's
+			// latest: the source no longer runs it.
+			label := b.StepId
+			if label == "" {
+				label = "(unlabelled)"
+			}
+			retired = append(retired, fmt.Sprintf("%s (%d prior runs, last seen %s)", label, b.Runs,
+				b.LastSeen.Format(timeFmt)))
 			continue
 		}
 		considered++
@@ -227,19 +263,26 @@ func (c Classifier) stepNeverStarted(ev *Evidence) Finding {
 			missing = append(missing, *b)
 		}
 	}
+	of := fmt.Sprintf("%s/%s/%s, %s,", ev.Header.Client, ev.Header.ProcessName, ev.Header.MainObjectType,
+		ev.Header.Source.Describe())
+	retiredNote := ""
+	if len(retired) > 0 {
+		retiredNote = fmt.Sprintf(". %d %s with at least %d prior runs did not run on any of the source's last %d "+
+			"runs, so the source no longer runs %s and %s not expected: %s", len(retired),
+			plural(len(retired), "step", "steps"), c.MinPriorRuns, c.MinPriorRuns,
+			plural(len(retired), "it", "them"), plural(len(retired), "it is", "they are"), strings.Join(retired, "; "))
+	}
 	if considered == 0 {
 		return notEvaluable(locus, fmt.Sprintf(
-			"the baseline holds no step of %s/%s/%s with at least %d prior runs, so there is no step this "+
-				"run was expected to have. %d baselines were read over the window ending %s",
-			ev.Header.Client, ev.Header.ProcessName, ev.Header.MainObjectType, c.MinPriorRuns,
-			len(ev.Prior.Baselines), ev.Prior.Window.Until.Format(timeFmt)),
+			"the baseline holds no step of %s with at least %d prior runs that the source still runs, so there "+
+				"is no step this run was expected to have. %d baselines were read over the window ending %s%s",
+			of, c.MinPriorRuns, len(ev.Prior.Baselines), ev.Prior.Window.Until.Format(timeFmt), retiredNote),
 			ev.baselineConfounders()...)
 	}
 	if len(missing) == 0 {
 		return Finding{Locus: locus, Verdict: Absent, Basis: fmt.Sprintf(
-			"all %d steps of %s/%s/%s with at least %d prior runs have a worker row in session %q",
-			considered, ev.Header.Client, ev.Header.ProcessName, ev.Header.MainObjectType,
-			c.MinPriorRuns, ev.SessionId),
+			"all %d steps of %s with at least %d prior runs have a worker row in session %q%s",
+			considered, of, c.MinPriorRuns, ev.SessionId, retiredNote),
 			Confounders: ev.baselineConfounders()}
 	}
 
@@ -263,16 +306,20 @@ func (c Classifier) stepNeverStarted(ev *Evidence) Finding {
 		conf = append(conf, observe.ConfounderStepLabelAmbiguous)
 	}
 	basis := fmt.Sprintf(
-		"%d of the %d steps of %s/%s/%s with at least %d prior runs have no worker row in session %q: %s. "+
+		"%d of the %d steps of %s with at least %d prior runs, and on at least one of the source's last %d, "+
+			"have no worker row in session %q: %s. "+
 			"The record cannot tell that from three other things: a conditional step whose `when` "+
 			"did not fire, a step that is not in the configuration this run used, and a step whose label "+
-			"collides with another's. The second is not checkable at all, because no run is bound to a "+
-			"workspace version, and the confounder vocabulary has no member for it",
-		len(missing), considered, ev.Header.Client, ev.Header.ProcessName, ev.Header.MainObjectType,
-		c.MinPriorRuns, ev.SessionId, strings.Join(names, "; "))
+			"collides with another's. The second is not checked here: the run's header records the workspace "+
+			"version it ran under, stamped when the run was inserted, but a version marks the whole "+
+			"workspace rather than this step's configuration, the baseline does not compare it, and the "+
+			"confounder vocabulary has no member for it",
+		len(missing), considered, of, c.MinPriorRuns, c.MinPriorRuns, ev.SessionId, strings.Join(names, "; "))
+	basis += retiredNote
 	if anyEmpty {
-		basis += ". One of the missing steps carries an empty cpipes_step_id, which ten reducing steps in " +
-			"the corpus do, so that row of the baseline may be two steps"
+		basis += ". One of the missing steps carries an empty cpipes_step_id, which rows written before " +
+			"release 4.1.26 do for every step that read the stage by file_key, so that row of the baseline " +
+			"may be two steps"
 	}
 	stepRef := missing[0].StepId
 	if len(missing) > 1 {
@@ -354,9 +401,9 @@ func (c Classifier) workerNotTerminated(ev *Evidence) Finding {
 			"The record says nothing about why: this locus collapses a killed task, an out-of-memory kill, "+
 			"a lost node and a hung read into one observation. Their six counts are NULL rather than 0, "+
 			"because only UpdatePipelineExecutionStatus sets them, so no arithmetic over this run's "+
-			"volumes includes them. **And none of them can say which step it is**: cpipes_step_id is set "+
-			"by that same update and the insert names eleven columns without it, so a worker that never "+
-			"terminated has an empty step label by construction, whatever its configuration said — %d of "+
+			"volumes includes them. **Their step label is the one their insert wrote**: the insert writes "+
+			"cpipes_step_id since release 4.1.26, so a worker that never terminated names its step, and a "+
+			"row written before then has an empty label, which only that same update set — %d of "+
 			"the %d carry one. The step aggregate then does not merely omit these rows: "+
 			"cpipes_execution_status_details is a GROUP BY filtered `status <> 'in progress'`, so "+
 			"the step's totals describe the workers that finished and read as a clean step",
@@ -533,8 +580,9 @@ func (c Classifier) sinkFailedUnderCompletedWorker(ev *Evidence) Finding {
 //
 // **This is the one locus of the nine that is a detector rather than a
 // predicate**, and the one that carries a threshold. It runs
-// observe.VolumeCollapse rather than restating its rule, so the two unsourced
-// numbers stay one thing to source, and the confounders on the finding
+// observe.VolumeCollapse rather than restating its rule, so its unsourced
+// numbers stay one thing to source, each step is judged against its own history
+// as the detector judges it (Evidence.Volume), and the confounders on the finding
 // are the ones the detector would have written on the anomaly — including the
 // four it reads from the run's configuration, which no structural predicate
 // here needs.
@@ -575,13 +623,15 @@ func (c Classifier) rowsLostSilently(ev *Evidence) Finding {
 		Extent:  ev.Extent.Extent,
 		Workers: ev.Workers,
 		Configs: map[string]*observe.ConfigConfounders{ev.SessionId: ev.Config},
+		Volume:  ev.Volume,
 	})
 	if len(anomalies) == 0 {
 		return Finding{Locus: locus, Verdict: Absent, Basis: fmt.Sprintf(
-			"%d of %d worker rows of session %q completed with both counts set, and none emitted fewer "+
-				"than %.0f%% of what it read over an input of at least %d rows (%s)",
-			withCounts, len(ev.Workers.Rows), ev.SessionId, 100*c.Volume.MinRatio, c.Volume.MinInput,
-			c.Volume.Ref())}
+			"%d of %d worker rows of session %q completed with both counts set, and none that read at "+
+				"least %d rows emitted less than %.0f%% of its step's median ratio over the step's last %d "+
+				"runs, or, for a step with fewer than %d prior runs, less than %.0f%% of what it read (%s)",
+			withCounts, len(ev.Workers.Rows), ev.SessionId, c.Volume.MinInput, 100*(1-c.Volume.MaxDrop),
+			c.Volume.HistoryRuns, c.Volume.MinPriorRuns, 100*c.Volume.MinRatio, c.Volume.Ref())}
 	}
 	var subjects, conf []string
 	for i := range anomalies {
@@ -594,9 +644,9 @@ func (c Classifier) rowsLostSilently(ev *Evidence) Finding {
 	}
 	basis := fmt.Sprintf(
 		"%s found %d of the %d completed worker rows of session %q emitting materially fewer rows than "+
-			"they read. This is the one locus of the nine that carries a threshold, and both of its numbers "+
-			"are unsourced: nothing in this repository has measured what a normal output ratio is "+
-			"for a JetStore step. The first anomaly's own basis: %s",
+			"their step usually does for what it reads. This is the one locus of the nine that carries a "+
+			"threshold, and its numbers are unsourced: nothing in this repository has measured how much a "+
+			"step's output ratio varies from run to run. The first anomaly's own basis: %s",
 		c.Volume.Ref(), len(anomalies), completed, ev.SessionId, anomalies[0].ExpectedBasis)
 	f := Finding{Locus: locus, Verdict: Present, Basis: basis, Confounders: conf, Subjects: subjects}
 	if len(anomalies) == 1 {
@@ -620,20 +670,24 @@ func (c Classifier) rowsLostSilently(ev *Evidence) Finding {
 // --- Locus 7 -----------------------------------------------------------------
 
 // perRecordFailuresReported is section 9.4 row 7: process_errors rows exist for
-// the run.
+// the run, and one of their error codes reports.
 //
-// Row 7's *cannot see* is dense and none of it is expressible as a confounder.
-// The table carries no cpipes_step_id and no pipeline_execution_details_key,
-// so an error row joins to one row per step of the run; six sites
-// construct one and no column says which; a single configuration can
-// route two operators into it; the count is censored at a cap that
-// differs by operator, 20 for jetrules and map_record and 50 for the inference
-// operators; and grouping_key is written by the jetrules operator only,
-// and by nothing before 2026-10-13.
+// **The rows are read for their codes and counted, and no message is kept or
+// quoted.** Each row is given its code (ReadErrorCodes, jets/errorcode), and a
+// code reports when its stored rows in the run reach its threshold and it is
+// not a debug raise. The locus is present when any code reports, and absent
+// when the run has rows and every code is quiet; either way the basis names
+// every code with its count, so a code below its threshold is still seen.
 //
-// The count is therefore reported as the lower bound it is, with the two
-// columns a single operator family writes counted separately so a reader can
-// see how much of the run's per-record evidence can say which column failed.
+// Row 7's *cannot see* is still dense. The table carries cpipes_step_id,
+// error_channel and operator_type only where the error channel's spec declares
+// them, so a row can lack all three, and it has no
+// pipeline_execution_details_key, so a row cannot be joined to one worker. The
+// count is censored at a cap that differs by operator, 20 for jetrules and
+// map_record unless configured and 50 for the inference operators, and past the
+// cap an operator stops storing rows, so a code's count is a lower bound; and
+// grouping_key is written by the jetrules operator only, and by nothing before
+// 2026-10-13.
 func (c Classifier) perRecordFailuresReported(ev *Evidence) Finding {
 	const locus = LocusPerRecordFailuresReported
 	if ev.Extent == nil || !ev.Extent.ExecutionRecord {
@@ -644,6 +698,16 @@ func (c Classifier) perRecordFailuresReported(ev *Evidence) Finding {
 			"jetsapi.process_errors is not deployed on this database, so the absence of a per-record "+
 				"failure cannot be told from the absence of the table")
 	}
+	if ev.Errors.Rows == 0 && ev.Header == nil && len(ev.workerRows()) == 0 {
+		// No run record at all: no header and no worker row. There was no run
+		// to report a failure or to fail to report one, and a registration
+		// session, which the delivery loci are judged on, is exactly this case.
+		// Absent here would count every such session into this locus's
+		// denominator as a run that reported nothing.
+		return notEvaluable(locus, fmt.Sprintf(
+			"session %q has no run header and no worker row, so there is no run whose per-record failures "+
+				"could have been reported; jetsapi.process_errors holds no row for it either", ev.SessionId))
+	}
 	if ev.Errors.Rows == 0 {
 		return Finding{Locus: locus, Verdict: Absent, Basis: fmt.Sprintf(
 			"jetsapi.process_errors holds no row for session %q. That is a weaker statement than it looks: "+
@@ -651,22 +715,62 @@ func (c Classifier) perRecordFailuresReported(ev *Evidence) Finding {
 				"channel to report through at all",
 			ev.SessionId, LocusPerRecordFailuresUnreportable)}
 	}
+	e := ev.Errors
+	var codes string
+	reporting := 0
+	switch {
+	case len(e.Codes) == 0:
+		// Rows read without their codes, which Gather does not produce: the
+		// rows are reported, as before codes, rather than hidden.
+		codes = "The rows were not read for their error codes, so they are reported as they stand"
+		reporting = -1
+	default:
+		parts := make([]string, len(e.Codes))
+		for i, cc := range e.Codes {
+			parts[i] = cc.Describe()
+			if cc.Reports() {
+				reporting++
+			}
+		}
+		codes = fmt.Sprintf("Its rows have %d error %s: %s", len(e.Codes), plural(len(e.Codes), "code", "codes"),
+			strings.Join(parts, "; "))
+		switch {
+		case reporting == 0:
+			codes += ". None reports, so the locus is absent for this run, and every code is counted here"
+		case reporting < len(e.Codes):
+			codes += fmt.Sprintf(". %d of them %s; the others are counted here and raise nothing", reporting,
+				plural(reporting, "reports", "report"))
+		}
+		if !e.Catalogue {
+			codes += ". The workspace's catalogue (jetsapi.error_code_catalogue) is absent from this database, " +
+				"so every workspace message reads uncatalogued"
+		}
+	}
 	basis := fmt.Sprintf(
-		"jetsapi.process_errors holds %d rows for session %q over %d shards, between %s and %s. "+
-			"**Read the count as a lower bound**: reporting is capped per operator instance at 20 for "+
-			"jetrules and map_record and 50 for the inference operators, and past the cap the "+
-			"operator logs once and keeps counting silently, so the censoring point varies with the "+
-			"cluster size. The rows cannot be attributed to a step or an operator: the table carries no "+
-			"cpipes_step_id and no pipeline_execution_details_key, six sites construct a row and no "+
-			"column says which, and one configuration in the corpus routes two operators' error "+
-			"channels into this same table. %d rows name an input_column and %d carry a saved rete "+
-			"session, which is as close as the table comes to saying which operator family wrote them; "+
-			"grouping_key is written by the jetrules operator only, and by nothing before 2026-10-13",
-		ev.Errors.Rows, ev.SessionId, ev.Errors.Shards,
-		ev.Errors.First.Format(timeFmt), ev.Errors.Last.Format(timeFmt),
-		ev.Errors.WithInputColumn, ev.Errors.WithReteSession)
-	return Finding{Locus: locus, Verdict: Present, Basis: basis,
-		Subjects: []string{fmt.Sprintf("%d process_errors rows", ev.Errors.Rows)}}
+		"jetsapi.process_errors holds %d rows for session %q over %d shards, between %s and %s. %s. "+
+			"**Read the counts as a lower bound**: reporting is capped per operator instance, at %d for "+
+			"jetrules and map_record unless their max_error_count says otherwise and 50 for the inference "+
+			"operators, and past the cap the operator stops storing rows and keeps counting silently, so "+
+			"the censoring point varies with the cluster size. A code is the head its catalogue entry or "+
+			"JetStore names, and no message is quoted here, because a message's tail can carry a record's "+
+			"values. The table names a row's cpipes_step_id, error_channel and operator_type only where the "+
+			"error channel's spec declares them, %d of these rows naming their operator type, and has no "+
+			"pipeline_execution_details_key, so a row cannot be joined to one worker. %d rows name an "+
+			"input_column and %d carry a saved rete session; grouping_key is written by the jetrules "+
+			"operator only, and by nothing before 2026-10-13",
+		e.Rows, ev.SessionId, e.Shards,
+		e.First.Format(timeFmt), e.Last.Format(timeFmt), codes,
+		errorcode.DefaultMaxErrorCount, e.WithOperatorType,
+		e.WithInputColumn, e.WithReteSession)
+	verdict := Present
+	if reporting == 0 {
+		verdict = Absent
+	}
+	f := Finding{Locus: locus, Verdict: verdict, Basis: basis, Codes: e.Codes}
+	if verdict == Present {
+		f.Subjects = []string{fmt.Sprintf("%d process_errors rows", e.Rows)}
+	}
+	return f
 }
 
 // --- Locus 8 -----------------------------------------------------------------
@@ -748,7 +852,7 @@ func (c Classifier) perRecordFailuresUnreportable(ev *Evidence) Finding {
 // that no predicate over jetsapi can answer it. So section 9.5's "eight of the
 // nine are computable in SQL" is right that this one is not, and this package
 // says so in every report rather than omitting the row: a locus that is never
-// asked is not a locus that never fires, and criterion 44's denominators are
+// asked is not a locus that never fires, and the per-class denominators are
 // what would lose the difference.
 func (c Classifier) writtenNotArrived(ev *Evidence) Finding {
 	const locus = LocusWrittenNotArrived
@@ -784,6 +888,125 @@ func (c Classifier) writtenNotArrived(ev *Evidence) Finding {
 			"and a later run of the same session overwrites the stage prefix, so *absent* and *superseded* "+
 			"are the same observation",
 		ev.SessionId, located, blank), conf...)
+}
+
+// --- Loci 10 and 11: a feed's deliveries ----------------------------------------
+
+// deliveryOverdue is the first of the two delivery loci: a feed anomaly with
+// signal arrival on the session, meaning nothing arrived within the feed's
+// declared cadence after it. feed_overdue hangs that finding on the session of
+// the feed's last delivery, the one after which nothing came, because a feed
+// that stops has no session of its own.
+func (c Classifier) deliveryOverdue(ev *Evidence) Finding {
+	return c.deliveryLocus(ev, LocusDeliveryOverdue, func(d *DeclaredFeed) bool {
+		missing, err := feedprofile.Missing(feedprofile.FeedOverdue, d.Feed.Profile, d.Feed.Cumulative)
+		return err == nil && len(missing) == 0
+	}, "declares a cadence, so feed_overdue judges it, and no arrival anomaly hangs on this delivery: "+
+		"either a later delivery came, or the feed was not yet overdue when it was last judged")
+}
+
+// deliveryDepartsProfile is the second: a feed anomaly with any other signal —
+// a delivery that arrived and departs from what the feed's profile declares.
+// The signal and the detector say which departure.
+func (c Classifier) deliveryDepartsProfile(ev *Evidence) Finding {
+	return c.deliveryLocus(ev, LocusDeliveryDepartsProfile, func(d *DeclaredFeed) bool {
+		for _, det := range feedprofile.Detectors {
+			if det == feedprofile.FeedOverdue {
+				continue
+			}
+			ok, err := feedprofile.Applies(det, d.Feed.Cumulative)
+			if err != nil || !ok {
+				continue
+			}
+			if missing, err := feedprofile.Missing(det, d.Feed.Profile, d.Feed.Cumulative); err == nil && len(missing) == 0 {
+				return true
+			}
+		}
+		return false
+	}, "declares what at least one delivery check compares against, and no departure anomaly hangs on this "+
+		"delivery")
+}
+
+// deliveryLocus is the predicate both delivery loci share.
+//
+//   - **Present** when a feed anomaly on the session lands at the locus. The
+//     basis names each feed by its source configuration, its client included,
+//     and says when the delivery was registered under another client.
+//   - **Absent** when the session is a delivery of a profiled feed whose
+//     declaration the locus's detectors judge, and no anomaly lands there. The
+//     basis says the verdict is as current as the last detection run over the
+//     feed, which this package cannot see.
+//   - **NotEvaluable** otherwise: the anomaly table is not deployed, or the
+//     session is not a registration of any feed whose profile the locus's
+//     detectors judge — which is what every pipeline run's own session is.
+func (c Classifier) deliveryLocus(ev *Evidence, locus string, judged func(*DeclaredFeed) bool,
+	absentBecause string) Finding {
+	fe := ev.Feed
+	if fe == nil || !fe.Read {
+		why := "no feed evidence was gathered for session " + ev.SessionId
+		if fe != nil && fe.Note != "" {
+			why = fe.Note
+		}
+		return notEvaluable(locus, why)
+	}
+	if placed := fe.At(locus); len(placed) > 0 {
+		return deliveryPresent(ev, locus, placed)
+	}
+	var judgedFeeds []string
+	for _, d := range fe.DeliveryOf() {
+		if judged(d) {
+			judgedFeeds = append(judgedFeeds, d.Name())
+		}
+	}
+	if len(judgedFeeds) == 0 {
+		why := fmt.Sprintf("session %q carries no feed anomaly at this locus and is not a registration of any "+
+			"feed whose profile this locus's detectors judge, so there is nothing to have fired", ev.SessionId)
+		if fe.Registrations == nil {
+			why += "; jetsapi.input_registry is not deployed, so which feed the session delivers could not be read"
+		}
+		return notEvaluable(locus, why)
+	}
+	return Finding{Locus: locus, Verdict: Absent, Basis: fmt.Sprintf(
+		"session %q is a delivery of %s, whose profile %s. A detector's verdict is read from "+
+			"jetsapi.anomaly, so this one is as current as the last detection run over the feed",
+		ev.SessionId, strings.Join(judgedFeeds, "; "), absentBecause)}
+}
+
+// deliveryPresent is a delivery locus that holds.
+func deliveryPresent(ev *Evidence, locus string, placed []observe.Anomaly) Finding {
+	fe := ev.Feed
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d feed anomaly/anomalies on session %q land at locus %s", len(placed), ev.SessionId, locus)
+	if locus == LocusDeliveryOverdue {
+		b.WriteString(". A feed that stops has no session of its own, so the finding hangs on the session of " +
+			"the feed's last delivery, the one after which nothing came")
+	}
+	for _, d := range fe.feedsOf(placed) {
+		fmt.Fprintf(&b, ". It concerns %s", d.Name())
+		if s := fe.RegisteredElsewhere(d); s != "" {
+			b.WriteString("; " + s)
+		}
+		if d.Configured && !d.Profiled {
+			b.WriteString("; its source configuration holds no profile that validates now, so the declaration the " +
+				"detector compared against cannot be re-read")
+		}
+	}
+	var conf, subjects []string
+	for _, a := range placed {
+		fmt.Fprintf(&b, ". %s, signal %s, observed %s: %s", a.DetectorRef, a.SignalType, a.ObservedValue,
+			a.ExpectedBasis)
+		subjects = append(subjects, "anomaly "+a.AnomalyId)
+		for _, x := range a.Confounders {
+			if !slices.Contains(conf, x) {
+				conf = append(conf, x)
+			}
+		}
+	}
+	// Which incident the finding is written on, its own or its condition's,
+	// is not decided here: a condition spans deliveries, and placing a finding
+	// in one reads incidents and verdicts, which is the shadow writer's
+	// (feed_condition.go, and the feedcondition package).
+	return Finding{Locus: locus, Verdict: Present, Basis: b.String(), Confounders: conf, Subjects: subjects}
 }
 
 // timeFmt is RFC3339 without the sub-second noise, which is what every basis

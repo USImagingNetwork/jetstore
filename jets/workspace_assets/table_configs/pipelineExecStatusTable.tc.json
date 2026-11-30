@@ -99,6 +99,42 @@
       "isHidden": true
     },
     {
+      "name": "main_input_records_count",
+      "table": "pipeline_execution_status",
+      "label": "Input Count",
+      "tooltip": "Records read from the run's main input (step reducing00), written when the run ends",
+      "isNumeric": true
+    },
+    {
+      "name": "dropped_records_count",
+      "table": "pipeline_execution_status",
+      "label": "Dropped Count",
+      "tooltip": "Records the mapping step's retain window dropped, outside its window around the file date or with no date in its column, written when the run ends; empty when no step names a window",
+      "isNumeric": true
+    },
+    {
+      "name": "input_span_days",
+      "table": "pipeline_execution_status",
+      "label": "Input Span",
+      "tooltip": "Days from the earliest to the latest date in the column a mapping step names in calculate_span_of, written when the run ends; empty when no step names one",
+      "isNumeric": true
+    },
+    {
+      "name": "input_core_span_days",
+      "table": "pipeline_execution_status",
+      "label": "Core Span",
+      "tooltip": "Days covered by the middle 98% of the dates in the span column (nearest-rank 1st to 99th percentile), measured before any retain window drops a record, written when the run ends; empty when no step names a span column",
+      "isNumeric": true
+    },
+    {
+      "name": "skipped_steps",
+      "table": "pipeline_execution_status",
+      "label": "Skipped Steps",
+      "tooltip": "Steps the run passed over, each as step index, step name and step id, with the reason: empty stage (its input had no data) or when false (its when condition was not met); empty when no step was skipped",
+      "maxLines": 3,
+      "columnWidth": 400
+    },
+    {
       "name": "user_email",
       "label": "User",
       "tooltip": "Who submitted the pipeline"
@@ -116,7 +152,7 @@
     }
   ],
   "sortColumn": "last_update",
-  "rowsPerPage": 10,
+  "rowsPerPage": 20,
   "isCheckboxVisible": true,
   "isCheckboxSingleSelect": true,
   "formStateBinding": {
@@ -258,6 +294,18 @@
       "action": "showScreen",
       "style": "secondary",
       "configScreenPath": "/executionStatsDetails/:session_id",
+      "isEnabledWhenHavingSelectedRows": true,
+      "navigationParams": {
+        "session_id": 10
+      }
+    },
+    {
+      "key": "viewIncident",
+      "label": "View Incident",
+      "action": "showScreen",
+      "style": "secondary",
+      "configScreenPath": "/incidents/session/:session_id",
+      "capability": "agent_supervision",
       "isEnabledWhenHavingSelectedRows": true,
       "navigationParams": {
         "session_id": 10

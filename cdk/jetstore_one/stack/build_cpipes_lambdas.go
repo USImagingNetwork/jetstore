@@ -58,7 +58,7 @@ func (jsComp *JetStoreStackComponents) BuildCpipesLambdas(scope constructs.Const
 	//   - CpipesStartShardingLambda and CpipesStartReducingLambda call
 	//     StartShardingComputePipes / StartReducingComputePipes, which plan a run and write
 	//     its configuration. Neither constructs a BuilderContext, so neither reaches
-	//     BuildPipeTransformationEvaluator (pipes_runtime_model.go:240) and neither has
+	//     BuildPipeTransformationEvaluator (pipes_runtime_model.go) and neither has
 	//     anywhere to put a site operator. Giving them the variable would say the extension
 	//     point is read somewhere it is not.
 	//   - CpipesPythonNodeLambda is a NewDockerImageFunction too, for the same reason as the
@@ -323,7 +323,7 @@ func (jsComp *JetStoreStackComponents) BuildCpipesLambdas(scope constructs.Const
 			"JETS_DOMAIN_KEY_SEPARATOR":                jsii.String(os.Getenv("JETS_DOMAIN_KEY_SEPARATOR")),
 			"JETS_DOMAIN_KEY_HASH_ALGO":                jsii.String(os.Getenv("JETS_DOMAIN_KEY_HASH_ALGO")),
 			"JETS_DOMAIN_KEY_HASH_SEED":                jsii.String(os.Getenv("JETS_DOMAIN_KEY_HASH_SEED")),
-			// Built-in error reporting (gap 26). Both are read by
+			// Built-in error reporting. Both are read by
 			// SynthesizeDefaultErrorChannels, which runs in the two starter lambdas and
 			// nowhere else: the node reads the synthesised configuration back out of
 			// cpipes_execution_status.cpipes_config_json rather than recomputing it, so
@@ -406,7 +406,7 @@ func (jsComp *JetStoreStackComponents) BuildCpipesLambdas(scope constructs.Const
 			"JETS_DOMAIN_KEY_SEPARATOR":                jsii.String(os.Getenv("JETS_DOMAIN_KEY_SEPARATOR")),
 			"JETS_DOMAIN_KEY_HASH_ALGO":                jsii.String(os.Getenv("JETS_DOMAIN_KEY_HASH_ALGO")),
 			"JETS_DOMAIN_KEY_HASH_SEED":                jsii.String(os.Getenv("JETS_DOMAIN_KEY_HASH_SEED")),
-			// Built-in error reporting (gap 26). Both are read by
+			// Built-in error reporting. Both are read by
 			// SynthesizeDefaultErrorChannels, which runs in the two starter lambdas and
 			// nowhere else: the node reads the synthesised configuration back out of
 			// cpipes_execution_status.cpipes_config_json rather than recomputing it, so

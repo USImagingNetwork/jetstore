@@ -123,8 +123,8 @@ type JetStoreStackComponents struct {
 	// built by dockerfiles/Dockerfile.cpipes_python_lambda, and the third arm of
 	// ecsOrLambdaChoice that routes a reducing iteration to it.
 	//
-	// **Unset means the stack that is deployed today, and that is the whole of exit
-	// criterion 96 for this change.** Nothing outside the two `if jsComp.DeployCpipesPython`
+	// **Unset means the stack that is deployed today, and that is the whole of what
+	// this change must keep.** Nothing outside the two `if jsComp.DeployCpipesPython`
 	// blocks (build_cpipes_lambdas.go, build_cpipes_sm.go) moves, so a deployment that has
 	// never heard of DEPLOY_CPIPES_PYTHON synthesises the template it synthesises now --
 	// measured as a byte comparison of the synthesised output rather than claimed; see
@@ -177,6 +177,10 @@ type JetStoreStackComponents struct {
 	InferTaskContainer    awsecs.ContainerDefinition
 	PersistentVolume      awsec2.Volume
 	InferAutoScalingGroup awsautoscaling.AutoScalingGroup
+	// InferLifecycleHookLambda attaches the persistent volume to a new infer instance. Nil
+	// unless the infer server is built. Kept here, rather than as a local of BuildInferEc2, so
+	// that AddLambdaErrorAlarms can watch it.
+	InferLifecycleHookLambda awslambda.Function
 }
 
 func (jsComp *JetStoreStackComponents) DoBuildInferServer() bool {
@@ -244,12 +248,13 @@ func GetS3SchemaTriggersPrefix() string {
 // back to the entry baked into the stack when the variable is unset or empty.
 //
 // It is the *defaulting* form, and the three JETS_*_LAMBDA_ENTRY variables that predate it
-// are not: JETS_API_GATEWAY_LAMBDA_ENTRY (build_api_lambdas.go:25),
-// JETS_SQS_REGISTER_KEY_LAMBDA_ENTRY (build_registerkey_lambdas.go:122) and
-// JETS_CPIPES_RUN_REPORTS_LAMBDA_ENTRY (build_lambdas.go:227) each gate a Lambda that is
-// not built at all when the variable is absent. Those three name a component that only a
-// site has; a caller of this helper names an alternative source for a component every
-// deployment already runs, so absent has to mean "the stock entry" rather than "nothing".
+// are not: JETS_API_GATEWAY_LAMBDA_ENTRY (BuildApiLambdas, build_api_lambdas.go),
+// JETS_SQS_REGISTER_KEY_LAMBDA_ENTRY (BuildRegisterKeyLambdas,
+// build_registerkey_lambdas.go) and JETS_CPIPES_RUN_REPORTS_LAMBDA_ENTRY (BuildLambdas,
+// build_lambdas.go) each gate a Lambda that is not built at all when the variable is
+// absent. Those three name a component that only a site has; a caller of this helper
+// names an alternative source for a component every deployment already runs, so absent
+// has to mean "the stock entry" rather than "nothing".
 //
 // There are two such callers, and they are the whole set: JETS_CPIPES_NODE_LAMBDA_ENTRY
 // (build_cpipes_lambdas.go, cpipesNodeLambdaDefaultEntry) and, as of 2026-09-16,
@@ -327,7 +332,7 @@ const (
 //
 // Ollama is the default, so a stack that has never heard of this variable synthesises the
 // container definition it synthesised before — byte for byte, since the vLLM branch adds
-// its keys only when selected. Whether vLLM is ever promoted to the default is item 17's
+// its keys only when selected. Whether vLLM is ever promoted to the default is a separate
 // decision and is deliberately not taken here.
 //
 // It decides two things and only two: which block of environment the container definition
@@ -375,32 +380,6 @@ func (jsComp *JetStoreStackComponents) InferEnvOrDefault(name, defaultValue stri
 		return v
 	}
 	return defaultValue
-}
-
-// InferDesiredCount returns the desired task count for the infer service, or nil to leave
-// the property out of the CloudFormation template entirely.
-//
-// nil is the default, and is the point of this function. CloudFormation only manages
-// DesiredCount when the property is present, so omitting it makes a stack update preserve
-// whatever the service is currently scaled to — running stays running, stopped stays
-// stopped. Pinned to a literal, every deploy reset the count and stopped a running infer
-// task mid-use, surfacing only as a 503 from the load balancer.
-//
-// The trade-off is at create time: with the property absent ECS defaults a brand new
-// service to 1, which launches a GPU instance as soon as the stack comes up. Set
-// INFER_DESIRED_COUNT=0 on the first deploy of a new stack to avoid paying for an idle
-// g5 before the service is wanted. On an existing stack, leave it unset.
-func (jsComp *JetStoreStackComponents) InferDesiredCount() *float64 {
-	v := os.Getenv("INFER_DESIRED_COUNT")
-	if v == "" {
-		return nil
-	}
-	n, err := strconv.Atoi(v)
-	if err != nil || n < 0 {
-		log.Println("Invalid INFER_DESIRED_COUNT, ignoring it and preserving the service's current scale")
-		return nil
-	}
-	return jsii.Number(float64(n))
 }
 
 // uiHealthCheckGracePeriodVariable gives the UI service time to start before ECS acts on the

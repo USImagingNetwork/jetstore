@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/artisoft-io/jetstore/jets/dbtest"
 	"github.com/artisoft-io/jetstore/jets/schema"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -34,22 +35,12 @@ func freshDB(t *testing.T) *pgxpool.Pool {
 		t.Skip("JETS_TEST_DSN not set; needs a throwaway Postgres")
 	}
 	ctx := context.Background()
-	admin, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := admin.Exec(ctx, "DROP DATABASE IF EXISTS "+testDB+" WITH (FORCE)"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := admin.Exec(ctx, "CREATE DATABASE "+testDB); err != nil {
-		t.Fatal(err)
-	}
-	admin.Close()
+	name := dbtest.CreateDatabase(t, testDB)
 	u, err := url.Parse(dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
-	u.Path = "/" + testDB
+	u.Path = "/" + name
 	pool, err := pgxpool.New(ctx, u.String())
 	if err != nil {
 		t.Fatal(err)
@@ -91,7 +82,7 @@ func TestManualRunGoesRequestedRunningOk(t *testing.T) {
 		t.Fatal(err)
 	}
 	runs, err := List(ctx, db, 0)
-	if err != nil || len(runs) != 2 {
+	if err != nil || len(runs) != len(Commands) {
 		t.Fatalf("after Request: %d runs, err %v; want one per command", len(runs), err)
 	}
 	for _, r := range runs {
@@ -110,8 +101,8 @@ func TestManualRunGoesRequestedRunningOk(t *testing.T) {
 	rec.Finish(ctx, map[string]int{"anomaliesWritten": 1}, nil)
 
 	runs, _ = List(ctx, db, 0)
-	if len(runs) != 2 {
-		t.Fatalf("%d rows after the command ran, want the requested two and no third", len(runs))
+	if len(runs) != len(Commands) {
+		t.Fatalf("%d rows after the command ran, want the requested %d and no more", len(runs), len(Commands))
 	}
 	var got *Run
 	for i := range runs {

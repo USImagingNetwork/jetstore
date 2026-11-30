@@ -1525,6 +1525,137 @@
       "title": "ChannelSpec",
       "type": "object"
     },
+    "ClaimSetSummaryPipe": {
+      "additionalProperties": false,
+      "description": "Summarises a delivery's claim records into its claim-set summary row: one partial per node of a step sharded by member, then a merge of the partials on one node, which writes the row.",
+      "properties": {
+        "claim_set_summary_config": {
+          "$ref": "#/$defs/ClaimSetSummarySpec",
+          "description": "Configuration of the claim_set_summary operator: its mode."
+        },
+        "comment": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Free text for the reader; ignored by JetStore.",
+          "title": "Comment"
+        },
+        "conditional_config": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ConditionalTransformationSpecClaimSetSummaryPipe"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Conditions that override fields of this operator or replace it altogether.",
+          "title": "Conditional Config"
+        },
+        "output_channel": {
+          "anyOf": [
+            {
+              "discriminator": {
+                "mapping": {
+                  "memory": "#/$defs/OutputChannelConfigMemory",
+                  "output": "#/$defs/OutputChannelConfigOutput",
+                  "sql": "#/$defs/OutputChannelConfigSql",
+                  "stage": "#/$defs/OutputChannelConfigStage"
+                },
+                "propertyName": "type"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/OutputChannelConfigMemory"
+                },
+                {
+                  "$ref": "#/$defs/OutputChannelConfigStage"
+                },
+                {
+                  "$ref": "#/$defs/OutputChannelConfigOutput"
+                },
+                {
+                  "$ref": "#/$defs/OutputChannelConfigSql"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The channel a partial is emitted on, whose channel spec carries the partial columns. Set in partial mode; a merge writes the summary row and takes none. Required when: equals(claim_set_summary_config.mode, partial).",
+          "title": "Output Channel"
+        },
+        "type": {
+          "const": "claim_set_summary",
+          "description": "The operator. Range: map_record, aggregate, analyze, high_freq, partition_writer, anonymize, distinct, shuffling, group_by, filter, sort, merge, jetrules, clustering, ollama, embed, vllm, infer, render.",
+          "title": "Type",
+          "type": "string"
+        },
+        "when": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExpressionNode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Guard: the transformation is applied only when this evaluates true."
+        }
+      },
+      "required": [
+        "type",
+        "claim_set_summary_config"
+      ],
+      "title": "TransformationSpecClaimSetSummary",
+      "type": "object"
+    },
+    "ClaimSetSummarySpec": {
+      "additionalProperties": false,
+      "description": "Configuration of the claim_set_summary operator: partial, on every node of a step whose input is sharded by member, or merge, on the one node of a later step that reads the partials.",
+      "properties": {
+        "comment": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Free text for the reader; ignored by JetStore.",
+          "title": "Comment"
+        },
+        "mode": {
+          "description": "partial summarises the node's records and emits one partial record; merge adds every partial of the run and writes the delivery's summary row.",
+          "enum": [
+            "partial",
+            "merge"
+          ],
+          "title": "Mode",
+          "type": "string"
+        }
+      },
+      "required": [
+        "mode"
+      ],
+      "title": "ClaimSetSummarySpec",
+      "type": "object"
+    },
     "ClusterShardingInfo": {
       "additionalProperties": false,
       "description": "Pipeline configuration for worker nodes - internal to JetStore",
@@ -1857,7 +1988,7 @@
             }
           ],
           "default": null,
-          "description": "Abort the pipeline after this many minutes.",
+          "description": "Minutes a node running on a Lambda may read its input, counted from the start of its invocation; past it the node stops reading, records its shard interrupted and the run fails. Checked per row only while reading, so leave a margin below the 15-minute Lambda timeout; ECS tasks and local runs ignore it, and 0 or unset means no limit.",
           "title": "Kill Switch Min"
         },
         "max_nbr_partitions": {
@@ -2781,6 +2912,19 @@
           "description": "The files the nodes of a reducing step read when its main input reads the stage area through file_key, each with its node and channel. Set by the reducing starter, which re-shards those files across the step's nodes.",
           "title": "Stage File Keys"
         },
+        "step_index": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The step's position in the pipeline's list of steps, the sharding step 0. Set by both starters; recorded on each worker row as pipeline_execution_details.cpipes_step_index.",
+          "title": "Step Index"
+        },
         "user_email": {
           "anyOf": [
             {
@@ -3401,6 +3545,46 @@
       "title": "ConditionalTransformationSpec",
       "type": "object"
     },
+    "ConditionalTransformationSpecClaimSetSummaryPipe": {
+      "additionalProperties": false,
+      "description": "Configuration to specify a condition to override fields of a transformation operator or replace the transformation altogether.",
+      "properties": {
+        "comment": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Free text for the reader; ignored by JetStore.",
+          "title": "Comment"
+        },
+        "then": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransformationSpecOverrideClaimSetSummaryPipe"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The override (type empty) or replacement (type set) applied when the condition holds."
+        },
+        "when": {
+          "$ref": "#/$defs/ExpressionNode",
+          "description": "When is the condition to evaluate, if true then apply the Then spec."
+        }
+      },
+      "required": [
+        "when"
+      ],
+      "title": "ConditionalTransformationSpec",
+      "type": "object"
+    },
     "ConditionalTransformationSpecClusteringPipe": {
       "additionalProperties": false,
       "description": "Configuration to specify a condition to override fields of a transformation operator or replace the transformation altogether.",
@@ -3942,6 +4126,46 @@
           "anyOf": [
             {
               "$ref": "#/$defs/TransformationSpecOverrideShufflingPipe"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The override (type empty) or replacement (type set) applied when the condition holds."
+        },
+        "when": {
+          "$ref": "#/$defs/ExpressionNode",
+          "description": "When is the condition to evaluate, if true then apply the Then spec."
+        }
+      },
+      "required": [
+        "when"
+      ],
+      "title": "ConditionalTransformationSpec",
+      "type": "object"
+    },
+    "ConditionalTransformationSpecSitePipe": {
+      "additionalProperties": false,
+      "description": "Configuration to specify a condition to override fields of a transformation operator or replace the transformation altogether.",
+      "properties": {
+        "comment": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Free text for the reader; ignored by JetStore.",
+          "title": "Comment"
+        },
+        "then": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TransformationSpecOverrideSitePipe"
             },
             {
               "type": "null"
@@ -4630,22 +4854,17 @@
           "title": "Comment"
         },
         "distinct_on": {
-          "anyOf": [
-            {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
           "description": "Columns forming the composite key rows are distinct on.",
-          "title": "Distinct On"
+          "items": {
+            "type": "string"
+          },
+          "title": "Distinct On",
+          "type": "array"
         }
       },
+      "required": [
+        "distinct_on"
+      ],
       "title": "DistinctSpec",
       "type": "object"
     },
@@ -4730,7 +4949,7 @@
     },
     "ElementGroup": {
       "additionalProperties": false,
-      "description": "Element: a group of a text template document - children emitted in array order, with a fallback for the case where none of them emitted.",
+      "description": "A group of a text template document: children emitted in array order, with a fallback for the case where none of them emitted.",
       "properties": {
         "comment": {
           "anyOf": [
@@ -4795,7 +5014,7 @@
     },
     "ElementParagraph": {
       "additionalProperties": false,
-      "description": "Element: a paragraph of a text template document - one block of markup, wrapped to the document's width.",
+      "description": "A paragraph of a text template document: one block of markup, wrapped to the document width.",
       "properties": {
         "comment": {
           "anyOf": [
@@ -6753,7 +6972,8 @@
             {
               "enum": [
                 "chat",
-                "completions"
+                "completions",
+                "generate"
               ],
               "type": "string"
             },
@@ -6762,7 +6982,7 @@
             }
           ],
           "default": null,
-          "description": "The route to call, passed to the backend: on vllm, chat (/v1/chat/completions) or completions (/v1/completions); on ollama, the ollama api, chat or generate. Engine default: chat (builder).",
+          "description": "The route to call, passed to the backend: on vllm, chat (/v1/chat/completions) or completions (/v1/completions); on ollama, the ollama api, chat or generate. Engine default: generate on ollama and chat on vllm (builder).",
           "title": "Api"
         },
         "backend": {
@@ -7185,7 +7405,7 @@
             }
           ],
           "default": null,
-          "description": "HasGroupedRows indicates that the channel contains grouped rows, most likely from the group_by or merge operator.",
+          "description": "HasGroupedRows indicates that the channel contains grouped rows, most likely from the group_by or merge operator. A splitter may not read a channel of grouped rows, declared here or written by a group_by or merge operator of its step: the start refuses it.",
           "title": "Has Grouped Rows"
         },
         "name": {
@@ -7227,7 +7447,7 @@
             }
           ],
           "default": null,
-          "description": "HasGroupedRows indicates that the channel contains grouped rows, most likely from the group_by or merge operator.",
+          "description": "HasGroupedRows indicates that the channel contains grouped rows, most likely from the group_by or merge operator. A splitter may not read a channel of grouped rows, declared here or written by a group_by or merge operator of its step: the start refuses it.",
           "title": "Has Grouped Rows"
         },
         "name": {
@@ -7553,7 +7773,7 @@
             }
           ],
           "default": null,
-          "description": "HasGroupedRows indicates that the channel contains grouped rows, most likely from the group_by or merge operator.",
+          "description": "HasGroupedRows indicates that the channel contains grouped rows, most likely from the group_by or merge operator. A splitter may not read a channel of grouped rows, declared here or written by a group_by or merge operator of its step: the start refuses it.",
           "title": "Has Grouped Rows"
         },
         "input_format_data_json": {
@@ -7690,7 +7910,7 @@
             }
           ],
           "default": null,
-          "description": "Cap on the sampled rows.",
+          "description": "The most rows a node keeps from the channel, across all its files: the first sampled, in file order.",
           "title": "Sampling Max Count"
         },
         "sampling_rate": {
@@ -7703,7 +7923,7 @@
             }
           ],
           "default": null,
-          "description": "Read one row in n.",
+          "description": "Read one row in n: the first row of each file, or of each byte range of a large file, then every n-th.",
           "title": "Sampling Rate"
         },
         "trim_columns": {
@@ -7799,7 +8019,7 @@
             }
           ],
           "default": null,
-          "description": "HasGroupedRows indicates that the channel contains grouped rows, most likely from the group_by or merge operator.",
+          "description": "HasGroupedRows indicates that the channel contains grouped rows, most likely from the group_by or merge operator. A splitter may not read a channel of grouped rows, declared here or written by a group_by or merge operator of its step: the start refuses it.",
           "title": "Has Grouped Rows"
         },
         "name": {
@@ -8106,7 +8326,7 @@
             }
           ],
           "default": null,
-          "description": "HasGroupedRows indicates that the channel contains grouped rows, most likely from the group_by or merge operator.",
+          "description": "HasGroupedRows indicates that the channel contains grouped rows, most likely from the group_by or merge operator. A splitter may not read a channel of grouped rows, declared here or written by a group_by or merge operator of its step: the start refuses it.",
           "title": "Has Grouped Rows"
         },
         "input_format_data_json": {
@@ -8196,7 +8416,7 @@
             }
           ],
           "default": null,
-          "description": "Input channels merged into this one.",
+          "description": "Input channels merged into this one. Read only from the input channel of a step's first pipe, on a step after the sharding step, and that pipe may not be a splitter: the start refuses a merge channel on a step that is or may be the sharding step, and under a splitter. A splitter on a later pipe of the step is valid.",
           "title": "Merge Channels"
         },
         "multi_columns_input": {
@@ -8333,7 +8553,7 @@
             }
           ],
           "default": null,
-          "description": "Cap on the sampled rows.",
+          "description": "The most rows a node keeps from the channel, across all its files: the first sampled, in file order.",
           "title": "Sampling Max Count"
         },
         "sampling_rate": {
@@ -8346,7 +8566,7 @@
             }
           ],
           "default": null,
-          "description": "Read one row in n.",
+          "description": "Read one row in n: the first row of each file, or of each byte range of a large file, then every n-th.",
           "title": "Sampling Rate"
         },
         "schema_provider": {
@@ -8825,7 +9045,7 @@
             }
           ],
           "default": null,
-          "description": "Counts the rule optimizer's statistics over the step's sessions, after each rule set, for the predicates and constants of its antecedents; each node writes one partial file under <stage>/process_name=<process>/session_id=<session>/optimizer_statistics/, which the run_reports function merge_optimizer_statistics merges into the workspace's jet_rules/optimizer_statistics.json. Off by default and free when off; for a statistics process run on demand.",
+          "description": "Counts the rule optimizer's statistics over the step's sessions, after each rule set, for the predicates and constants of its antecedents; each node writes one partial file under <stage>/process_name=<process>/session_id=<session>/optimizer_statistics/, which the run_reports function merge_optimizer_statistics merges into the process's own statistics file in the workspace, jet_rules/<process>.optimizer_statistics.json, less the rule sets the report directives' optimizerStatisticsExclude names. Off by default and free when off; for a statistics process run on demand.",
           "title": "Optimizer Statistics"
         },
         "output_channels": {
@@ -8872,17 +9092,9 @@
           "title": "Pool Size"
         },
         "process_name": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "ProcessName is the jetrules process name to use.",
-          "title": "Process Name"
+          "description": "The rules the step runs. Once the run's env variables are substituted, it names a rule sequence of the workspace, or else a rule set by its main rule file, as workspace_control.json lists them. The start refuses a jetrules step that has none, or whose name resolves to neither, and the pipeline does not start; a name still holding a variable the start does not have, or any variable when the document has an addl_env, is left to the run.",
+          "title": "Process Name",
+          "type": "string"
         },
         "rule_config": {
           "anyOf": [
@@ -8929,7 +9141,8 @@
         }
       },
       "required": [
-        "output_channels"
+        "output_channels",
+        "process_name"
       ],
       "title": "JetrulesSpec",
       "type": "object"
@@ -9744,6 +9957,19 @@
       "additionalProperties": false,
       "description": "Optional configuration for map_record operator: log trace info, read column mapping from db table.",
       "properties": {
+        "calculate_span_of": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Output column, by its canonical name, whose dates give the run's input span on Pipeline Status: the days from the earliest to the latest value over the records the step maps.",
+          "title": "Calculate Span Of"
+        },
         "comment": {
           "anyOf": [
             {
@@ -9861,6 +10087,18 @@
           "default": null,
           "description": "What to do with a record whose column transformation failed. Range: pass_through (default, the record is sent to the output), drop, fail. fail_on_error is the legacy spelling of on_error: fail, honoured when on_error is not set. Engine default: pass_through (builder).",
           "title": "On Error"
+        },
+        "retain_window": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RetainWindowSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Keep only the records whose date column falls within a window around the file date ($DATE_FILE_KEY), and drop the rest, counted by reason on Pipeline Status."
         }
       },
       "title": "MapRecordSpec",
@@ -12757,6 +12995,7 @@
                     "aggregate": "#/$defs/TransformationSpecAggregate",
                     "analyze": "#/$defs/TransformationSpecAnalyze",
                     "anonymize": "#/$defs/TransformationSpecAnonymize",
+                    "claim_set_summary": "#/$defs/TransformationSpecClaimSetSummary",
                     "clustering": "#/$defs/TransformationSpecClustering",
                     "distinct": "#/$defs/TransformationSpecDistinct",
                     "embed": "#/$defs/TransformationSpecEmbed",
@@ -12833,6 +13072,9 @@
                   },
                   {
                     "$ref": "#/$defs/TransformationSpecRender"
+                  },
+                  {
+                    "$ref": "#/$defs/TransformationSpecClaimSetSummary"
                   },
                   {
                     "$ref": "#/$defs/TransformationSpecSite"
@@ -12992,6 +13234,7 @@
                     "aggregate": "#/$defs/TransformationSpecAggregate",
                     "analyze": "#/$defs/TransformationSpecAnalyze",
                     "anonymize": "#/$defs/TransformationSpecAnonymize",
+                    "claim_set_summary": "#/$defs/TransformationSpecClaimSetSummary",
                     "clustering": "#/$defs/TransformationSpecClustering",
                     "distinct": "#/$defs/TransformationSpecDistinct",
                     "embed": "#/$defs/TransformationSpecEmbed",
@@ -13068,6 +13311,9 @@
                   },
                   {
                     "$ref": "#/$defs/TransformationSpecRender"
+                  },
+                  {
+                    "$ref": "#/$defs/TransformationSpecClaimSetSummary"
                   },
                   {
                     "$ref": "#/$defs/TransformationSpecSite"
@@ -13550,6 +13796,51 @@
         "type"
       ],
       "title": "ReportCmdSpec",
+      "type": "object"
+    },
+    "RetainWindowSpec": {
+      "additionalProperties": false,
+      "description": "A map_record step's retain window: an output column and the days before and after the file date between which a record is kept.",
+      "properties": {
+        "column": {
+          "description": "Output column, by its canonical name, whose date decides whether a record is kept.",
+          "title": "Column",
+          "type": "string"
+        },
+        "days_after_file_date": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Days after the file date the window ends, inclusive; an int or a string with env var substitution, a non-negative integer once substituted. Engine default: 0 (builder).",
+          "title": "Days After File Date"
+        },
+        "days_before_file_date": {
+          "anyOf": [
+            {
+              "type": "integer"
+            },
+            {
+              "type": "string"
+            }
+          ],
+          "description": "Days before the file date the window starts, inclusive; an int or a string with env var substitution, a non-negative integer once substituted.",
+          "title": "Days Before File Date"
+        }
+      },
+      "required": [
+        "column",
+        "days_before_file_date"
+      ],
+      "title": "RetainWindowSpec",
       "type": "object"
     },
     "S3CopyFileSpec": {
@@ -15003,6 +15294,157 @@
         }
       },
       "title": "SiteOperatorSpec",
+      "type": "object"
+    },
+    "SitePipe": {
+      "additionalProperties": false,
+      "description": "Runs an operator the deployment supplies rather than JetStore: any type the built-in operators do not name, built through the site operator registry, with its own configuration in site_config. What the operator does is the deployment's to say.",
+      "properties": {
+        "columns": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ColumnMapping"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The column transformations, handed to the factory as specs; the operator builds evaluators from them through OperatorEnv.ColumnEvaluator.",
+          "title": "Columns"
+        },
+        "comment": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Free text for the reader; ignored by JetStore.",
+          "title": "Comment"
+        },
+        "conditional_config": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ConditionalTransformationSpecSitePipe"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Conditions that override fields of this operator or replace it altogether.",
+          "title": "Conditional Config"
+        },
+        "new_record": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Emit a new record rather than augmenting the input one.",
+          "title": "New Record"
+        },
+        "output_channel": {
+          "description": "The channel the operator writes to.",
+          "discriminator": {
+            "mapping": {
+              "memory": "#/$defs/OutputChannelConfigMemory",
+              "output": "#/$defs/OutputChannelConfigOutput",
+              "sql": "#/$defs/OutputChannelConfigSql",
+              "stage": "#/$defs/OutputChannelConfigStage"
+            },
+            "propertyName": "type"
+          },
+          "oneOf": [
+            {
+              "$ref": "#/$defs/OutputChannelConfigMemory"
+            },
+            {
+              "$ref": "#/$defs/OutputChannelConfigStage"
+            },
+            {
+              "$ref": "#/$defs/OutputChannelConfigOutput"
+            },
+            {
+              "$ref": "#/$defs/OutputChannelConfigSql"
+            }
+          ],
+          "title": "Output Channel"
+        },
+        "site_config": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SiteOperatorSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Configuration of the site-supplied operator: its error channel, its error cap, and its own configuration document."
+        },
+        "type": {
+          "description": "The operator, naming none of the built-in operators: an unrecognised type is what sends the builder's dispatch to the site operator registry.",
+          "minLength": 1,
+          "not": {
+            "enum": [
+              "ollama",
+              "embed",
+              "vllm",
+              "partition_writer",
+              "map_record",
+              "aggregate",
+              "analyze",
+              "high_freq",
+              "anonymize",
+              "distinct",
+              "shuffling",
+              "group_by",
+              "filter",
+              "sort",
+              "merge",
+              "jetrules",
+              "clustering",
+              "infer",
+              "render",
+              "claim_set_summary"
+            ]
+          },
+          "title": "Type",
+          "type": "string"
+        },
+        "when": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExpressionNode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Guard: the transformation is applied only when this evaluates true."
+        }
+      },
+      "required": [
+        "output_channel",
+        "type"
+      ],
+      "title": "TransformationSpecSite",
       "type": "object"
     },
     "SortPipe": {
@@ -17315,6 +17757,7 @@
           "aggregate": "#/$defs/TransformationSpecAggregate",
           "analyze": "#/$defs/TransformationSpecAnalyze",
           "anonymize": "#/$defs/TransformationSpecAnonymize",
+          "claim_set_summary": "#/$defs/TransformationSpecClaimSetSummary",
           "clustering": "#/$defs/TransformationSpecClustering",
           "distinct": "#/$defs/TransformationSpecDistinct",
           "embed": "#/$defs/TransformationSpecEmbed",
@@ -17391,6 +17834,9 @@
         },
         {
           "$ref": "#/$defs/TransformationSpecRender"
+        },
+        {
+          "$ref": "#/$defs/TransformationSpecClaimSetSummary"
         },
         {
           "$ref": "#/$defs/TransformationSpecSite"
@@ -17992,6 +18438,104 @@
         }
       },
       "title": "TransformationSpecBase",
+      "type": "object"
+    },
+    "TransformationSpecClaimSetSummary": {
+      "additionalProperties": false,
+      "description": "Summarises a delivery's claim records into its claim-set summary row, read by the feed detection: one partial per node of a step sharded by member, then a merge of the partials on one node, which writes the row.",
+      "properties": {
+        "claim_set_summary_config": {
+          "$ref": "#/$defs/ClaimSetSummarySpec",
+          "description": "Configuration of the claim_set_summary operator: its mode."
+        },
+        "comment": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Free text for the reader; ignored by JetStore.",
+          "title": "Comment"
+        },
+        "conditional_config": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ConditionalTransformationSpec"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Conditions that override fields of this operator or replace it altogether.",
+          "title": "Conditional Config"
+        },
+        "output_channel": {
+          "anyOf": [
+            {
+              "discriminator": {
+                "mapping": {
+                  "memory": "#/$defs/OutputChannelConfigMemory",
+                  "output": "#/$defs/OutputChannelConfigOutput",
+                  "sql": "#/$defs/OutputChannelConfigSql",
+                  "stage": "#/$defs/OutputChannelConfigStage"
+                },
+                "propertyName": "type"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/OutputChannelConfigMemory"
+                },
+                {
+                  "$ref": "#/$defs/OutputChannelConfigStage"
+                },
+                {
+                  "$ref": "#/$defs/OutputChannelConfigOutput"
+                },
+                {
+                  "$ref": "#/$defs/OutputChannelConfigSql"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The channel a partial is emitted on, whose channel spec carries the partial columns. Set in partial mode; a merge writes the summary row and takes none. Required when: equals(claim_set_summary_config.mode, partial).",
+          "title": "Output Channel"
+        },
+        "type": {
+          "const": "claim_set_summary",
+          "description": "The operator. Range: map_record, aggregate, analyze, high_freq, partition_writer, anonymize, distinct, shuffling, group_by, filter, sort, merge, jetrules, clustering, ollama, embed, vllm, infer, render.",
+          "title": "Type",
+          "type": "string"
+        },
+        "when": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ExpressionNode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Guard: the transformation is applied only when this evaluates true."
+        }
+      },
+      "required": [
+        "type",
+        "claim_set_summary_config"
+      ],
+      "title": "TransformationSpecClaimSetSummary",
       "type": "object"
     },
     "TransformationSpecClustering": {
@@ -20180,6 +20724,62 @@
       "title": "TransformationSpecOverride",
       "type": "object"
     },
+    "TransformationSpecOverrideClaimSetSummaryPipe": {
+      "additionalProperties": false,
+      "description": "Fragments of transformation operator to override fields of the host transformation operator.",
+      "properties": {
+        "comment": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Free text for the reader; ignored by JetStore.",
+          "title": "Comment"
+        },
+        "output_channel": {
+          "anyOf": [
+            {
+              "discriminator": {
+                "mapping": {
+                  "memory": "#/$defs/OutputChannelConfigMemory",
+                  "output": "#/$defs/OutputChannelConfigOutput",
+                  "sql": "#/$defs/OutputChannelConfigSql",
+                  "stage": "#/$defs/OutputChannelConfigStage"
+                },
+                "propertyName": "type"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/OutputChannelConfigMemory"
+                },
+                {
+                  "$ref": "#/$defs/OutputChannelConfigStage"
+                },
+                {
+                  "$ref": "#/$defs/OutputChannelConfigOutput"
+                },
+                {
+                  "$ref": "#/$defs/OutputChannelConfigSql"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The channel the operator writes to.",
+          "title": "Output Channel"
+        }
+      },
+      "title": "TransformationSpecOverride",
+      "type": "object"
+    },
     "TransformationSpecOverrideClusteringPipe": {
       "additionalProperties": false,
       "description": "Fragments of transformation operator to override fields of the host transformation operator.",
@@ -21204,6 +21804,78 @@
       "title": "TransformationSpecOverride",
       "type": "object"
     },
+    "TransformationSpecOverrideSitePipe": {
+      "additionalProperties": false,
+      "description": "Fragments of transformation operator to override fields of the host transformation operator.",
+      "properties": {
+        "columns": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/ColumnMapping"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The column transformations producing the output record.",
+          "title": "Columns"
+        },
+        "comment": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Free text for the reader; ignored by JetStore.",
+          "title": "Comment"
+        },
+        "output_channel": {
+          "anyOf": [
+            {
+              "discriminator": {
+                "mapping": {
+                  "memory": "#/$defs/OutputChannelConfigMemory",
+                  "output": "#/$defs/OutputChannelConfigOutput",
+                  "sql": "#/$defs/OutputChannelConfigSql",
+                  "stage": "#/$defs/OutputChannelConfigStage"
+                },
+                "propertyName": "type"
+              },
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/OutputChannelConfigMemory"
+                },
+                {
+                  "$ref": "#/$defs/OutputChannelConfigStage"
+                },
+                {
+                  "$ref": "#/$defs/OutputChannelConfigOutput"
+                },
+                {
+                  "$ref": "#/$defs/OutputChannelConfigSql"
+                }
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The channel the operator writes to.",
+          "title": "Output Channel"
+        }
+      },
+      "title": "TransformationSpecOverride",
+      "type": "object"
+    },
     "TransformationSpecOverrideSortPipe": {
       "additionalProperties": false,
       "description": "Fragments of transformation operator to override fields of the host transformation operator.",
@@ -21902,7 +22574,8 @@
               "jetrules",
               "clustering",
               "infer",
-              "render"
+              "render",
+              "claim_set_summary"
             ]
           },
           "title": "Type",

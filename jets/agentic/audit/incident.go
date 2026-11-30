@@ -44,8 +44,10 @@ import (
 // two files are separate, and corrected because *no write path* now reads as a
 // claim about the package rather than about the file.
 
-// The nine loci, mirroring `IncidentLocus` in model.py and the
-// CHECK the DDL generates from it. Named constants for the same reason the
+// The thirteen loci, mirroring `IncidentLocus` in model.py and the
+// CHECK the DDL generates from it: nine positions in a run's execution record,
+// then two in a feed's deliveries, then a job's failure, then a run whose main
+// input held no records. Named constants for the same reason the
 // approval states are: a vocabulary written as string literals is a typo away
 // from a filter that silently matches nothing.
 const (
@@ -58,10 +60,18 @@ const (
 	LocusPerRecordFailuresReported      = "per_record_failures_reported"
 	LocusPerRecordFailuresUnreportable  = "per_record_failures_unreportable"
 	LocusWrittenNotArrived              = "written_not_arrived"
+	LocusDeliveryOverdue                = "delivery_overdue"
+	LocusDeliveryDepartsProfile         = "delivery_departs_profile"
+	LocusJobFailed                      = "job_failed"
+	LocusMainInputEmpty                 = "main_input_empty"
 )
 
 // IncidentLoci is the vocabulary in its defined order, which is the order the
-// table is written in and roughly the order in which a run fails. It is sent to
+// table is written in and roughly the order in which a run fails. The two
+// delivery loci come after the run loci because the vocabulary is appended to
+// and never renumbered, not because a delivery fails after a run: it precedes
+// one. The job locus comes after them for the same reason, and the empty main
+// input, a run position, after it. It is sent to
 // the screen rather than repeated there, on the same argument the transition set
 // is: the client's copy of a vocabulary is the copy that cannot be enforced.
 var IncidentLoci = []string{
@@ -69,6 +79,9 @@ var IncidentLoci = []string{
 	LocusWorkerFailed, LocusSinkFailedUnderCompletedWorker, LocusRowsLostSilently,
 	LocusPerRecordFailuresReported, LocusPerRecordFailuresUnreportable,
 	LocusWrittenNotArrived,
+	LocusDeliveryOverdue, LocusDeliveryDepartsProfile,
+	LocusJobFailed,
+	LocusMainInputEmpty,
 }
 
 // IncidentStatuses is `IncidentStatus`'s eleven values. **Three of them are
@@ -137,7 +150,7 @@ func inVocabulary(vocab []string, v string) bool {
 //
 // **`Statement` is the only property in the whole domain model carrying
 // `data_classification = "PHI"`** (`statement`,
-// `tools/jets_agentic/jets_agentic/model.py:661`), and the marker reaches the
+// `tools/jets_agentic/jets_agentic/model.py`), and the marker reaches the
 // workspace as a rule-visible triple.
 //
 // **~~Nothing in Go or in the browser reads that marker.~~ It was given a
@@ -220,7 +233,7 @@ type Hypothesis struct {
 	// 20 of 29 on its model arm. Without the column such a row is
 	// indistinguishable from a sound one once written.
 	Locus string
-	// Basis is the `basis` column: criterion 45's last clause, persisted.
+	// Basis is the `basis` column: why the hypothesis ranks where it does, persisted.
 	Basis HypothesisBasis
 }
 
@@ -257,6 +270,15 @@ type IncidentSummary struct {
 	Confounders     []string
 	ModelVersion    string
 	HypothesisCount int
+	// Client is the client the incident's session is registered to, "" when
+	// nothing registered it or the registration has been purged. ObjectType is
+	// the object type of the session's file, file_key_staging.object_type by
+	// file key (a run's main input file, a delivery's file), and not the
+	// registry's object_type column, which holds the domain key; "" when the
+	// input is not a staged file. Only the paged list reads them
+	// (ListIncidentPage); see listing.go.
+	Client     string
+	ObjectType string
 }
 
 // Incident is one incident with its ranked hypotheses, which is how a human reads
@@ -266,9 +288,9 @@ type Incident struct {
 	Hypotheses []Hypothesis
 }
 
-// maxIncidentPage bounds a list, on ListProposals's argument: it is a ceiling on
-// a screen meant to be worked through rather than a paging cursor, and a
-// deployment that reaches it has a triage problem rather than a paging problem.
+// maxIncidentPage bounds one page of the incident list, on maxProposalPage's
+// terms: the screen pages by offset (ListIncidentPage), and this is the ceiling
+// on a page.
 const maxIncidentPage = 500
 
 // ErrNoIncident is returned when no such incident exists — a stale link or a
@@ -280,7 +302,7 @@ func (e *ErrNoIncident) Error() string { return fmt.Sprintf("no incident %s", e.
 // ErrTablesNotDeployed is returned when the query names a table that does not
 // exist — Postgres 42P01.
 //
-// **This is the precondition criterion 34 carried and its text did not say.**
+// **This is a precondition of the anomaly detectors that is easy to miss.**
 // `jetsapi.incident` and `jetsapi.hypothesis` reach a database only through
 // `audit.InstallSchema`, which runs on `update_db -migrateDb`,
 // so on any deployment that has not been migrated since they were added these tables are
@@ -317,13 +339,23 @@ func notDeployed(err error) error {
 // has checked at the bottom. Detection time is the only column here that no agent
 // judges.
 func ListIncidents(ctx context.Context, db Querier, statuses []string, limit int) ([]IncidentSummary, error) {
-	if limit <= 0 || limit > maxIncidentPage {
-		limit = maxIncidentPage
-	}
-	for _, s := range statuses {
-		if !KnownIncidentStatus(s) {
-			return nil, fmt.Errorf("%q is not an incident status; the vocabulary is IncidentStatus's eleven", s)
-		}
+	rows, _, err := ListIncidentPage(ctx, db, statuses, ListPage{Limit: limit})
+	return rows, err
+}
+
+// IncidentsOnSessions returns the incidents written on the given sessions, at
+// any locus, by session and then by locus. It is what a person who holds a
+// session, such as a pipeline run's or a delivery's, asks first: which
+// incidents are on it. A session with none has no row, and no session is an
+// empty list.
+//
+// **It answers only for the session itself.** A later delivery of a feed's
+// standing condition carries no incident of its own: the condition's incident
+// is on another session, and which one is derived by the feedcondition
+// package, not read here.
+func IncidentsOnSessions(ctx context.Context, db Querier, sessions []string) ([]IncidentSummary, error) {
+	if len(sessions) == 0 {
+		return nil, nil
 	}
 	rows, err := db.Query(ctx,
 		`SELECT i.incident_id, i.incident_session_id, coalesce(i.incident_run_ref, ''),
@@ -338,11 +370,11 @@ func ListIncidents(ctx context.Context, db Querier, statuses []string, limit int
 		           FROM jetsapi.hypothesis
 		          GROUP BY hypothesis_incident_ref) h
 		     ON h.hypothesis_incident_ref = i.incident_id
-		  WHERE cardinality($1::text[]) = 0 OR i.status = ANY($1::text[])
-		  ORDER BY i.incident_detected_at DESC, i.incident_id
-		  LIMIT $2`, nonNil(statuses), limit)
+		  WHERE i.incident_session_id = ANY($1::text[])
+		  ORDER BY i.incident_session_id, i.incident_locus, i.incident_id
+		  LIMIT $2`, sessions, maxIncidentPage)
 	if err != nil {
-		return nil, fmt.Errorf("while listing incidents: %w", notDeployed(err))
+		return nil, fmt.Errorf("while reading the incidents on sessions %v: %w", sessions, notDeployed(err))
 	}
 	defer rows.Close()
 	var out []IncidentSummary
@@ -356,7 +388,7 @@ func ListIncidents(ctx context.Context, db Querier, statuses []string, limit int
 		out = append(out, s)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("while listing incidents: %w", notDeployed(err))
+		return nil, fmt.Errorf("while reading the incidents on sessions %v: %w", sessions, notDeployed(err))
 	}
 	return out, nil
 }

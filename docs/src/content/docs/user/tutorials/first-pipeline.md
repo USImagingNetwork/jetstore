@@ -64,7 +64,7 @@ step, is `completed`.
 3. Tick the eligibility row and press **View Loaded Data**. These are the vendor's own columns,
    exactly as they arrived, one row per member.
 
-![The staging table CI_D1_hc:Eligibility: the vendor's columns, Effective_Date to Member_ID, with the first ten of 22 members.](../../../../assets/screenshots/user/tutorials/first-pipeline/staging-table.png)
+![The staging table CI_D1_hc:Eligibility: the vendor's columns, Effective_Date to Member_ID, with the first 20 of 22 members.](../../../../assets/screenshots/user/tutorials/first-pipeline/staging-table.png)
 
 Look at the columns before you go further: they are what the source mapping expects to find. A
 missing or renamed column is the usual reason a new vendor's file maps badly.
@@ -95,7 +95,7 @@ row for `hc:Eligibility`, session `1767604500201`, and press **View Loaded Data*
 carry the data model's names, `hc:Member_ID` and the rest, and each row carries the member as its
 domain key.
 
-![The domain table hc:Eligibility: the data model's properties, with each member's id as hc:Eligibility:domain_key, first ten of 22 rows.](../../../../assets/screenshots/user/tutorials/first-pipeline/mapped-table.png)
+![The domain table hc:Eligibility: the data model's properties, with each member's id as hc:Eligibility:domain_key, first 20 of 22 rows.](../../../../assets/screenshots/user/tutorials/first-pipeline/mapped-table.png)
 
 ## 6. Patient_Profile_Template runs
 
@@ -105,10 +105,10 @@ is automated: it starts by itself once all three tables are registered for the p
 few minutes.
 
 On **Pipelines Status**, tick its completed run, session `1767608400301`, and press **View Execution
-Details**. Each step is a row: the run shards the eligibility and both claims, sorts each member's
+Details**; a pop-up opens over Home. Each step is a row: the run shards the eligibility and both claims, sorts each member's
 records together, and in its last step hands each member to the rule engine, which writes 22 profiles.
 
-![Pipeline Execution Details of the completed Patient_Profile_Template run: seven steps, sharding and reducing00 to reducing05, each completed; the last read 22 records and wrote 44.](../../../../assets/screenshots/user/tutorials/first-pipeline/execution-details.png)
+![The Pipeline Execution Details pop-up over Home, for the completed Patient_Profile_Template run: seven steps, step index 0 to 6, from reducing00, the sharding step, to Eligibility.sorted, each completed; the last read 22 records and wrote 44.](../../../../assets/screenshots/user/tutorials/first-pipeline/execution-details.png)
 
 [Pipelines and sessions](/docs/user/concepts/pipelines-and-sessions/) explains the steps and the
 statuses.

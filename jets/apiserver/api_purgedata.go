@@ -193,13 +193,7 @@ func (server *Server) ResetDomainTables(purgeDataAction *PurgeDataAction) (*map[
 	// Clear and rebuild the domain table using the update_db command line
 	// Also migrate the system tables to latest schema
 	log.Println("Rebuild Domain Tables")
-	serverArgs := []string{"-drop", "-migrateDb"}
-	if purgeDataAction.RunUiDbInitScript {
-		serverArgs = append(serverArgs, "-initWorkspaceDb")
-	}
-	if *usingSshTunnel {
-		serverArgs = append(serverArgs, "-usingSshTunnel")
-	}
+	serverArgs := resetDomainTablesArgs(purgeDataAction.RunUiDbInitScript, *usingSshTunnel)
 	_, err = datatable.RunUpdateDb(purgeDataAction.getWorkspaceName(), &serverArgs)
 	if err != nil {
 		return nil, http.StatusInternalServerError, fmt.Errorf("while running updateDb: %v", err)
@@ -208,6 +202,29 @@ func (server *Server) ResetDomainTables(purgeDataAction *PurgeDataAction) (*map[
 		return nil, http.StatusInternalServerError, err
 	}
 	return &map[string]interface{}{}, http.StatusOK, nil
+}
+
+// resetDomainTablesArgs is the update_db command line of a reset.
+//
+// With the init scripts it runs the base init (-initBaseWorkspaceDb: JetStore's
+// jets_init_db.sql, then the workspace's base__workspace_init_db.sql) before the
+// client scripts (-initWorkspaceDb), which since 2024-10 skip the base file.
+// **The base init was missing, and a new installation had no roles**: on a
+// database with no jetstore_release row the apiserver's first start comes here
+// (checkDomainTablesVersion), records the release, and only the next release
+// would have applied jets_init_db.sql. So the roles, their capabilities, the
+// system user and the mapping functions were absent until then. update_db runs
+// the base init after the migration and before the client scripts, whatever the
+// order of the flags.
+func resetDomainTablesArgs(runInitScripts, usingSshTunnel bool) []string {
+	args := []string{"-drop", "-migrateDb"}
+	if runInitScripts {
+		args = append(args, "-initBaseWorkspaceDb", "-initWorkspaceDb")
+	}
+	if usingSshTunnel {
+		args = append(args, "-usingSshTunnel")
+	}
+	return args
 }
 
 // resetSessionTables clears the session tables of a reset, in one transaction:
@@ -224,6 +241,18 @@ func (server *Server) ResetDomainTables(purgeDataAction *PurgeDataAction) (*map[
 // sessionpurge.ReasonUser, since a reset is an admin's deletion of every session.
 // The reset's other session tables (input_loader_status and the rest) are left
 // as they were: none of them is a run, and the orphan sweep removes them.
+//
+// **The claim-set summaries are the exception, and are truncated with the
+// registries** (jetsapi.claim_set_summary, created by jets-agentic, so only
+// where it exists). A summary stands in for a delivery's claim rows, which the
+// reset has just dropped with every domain table, and it is read only for a
+// delivery still in input_registry, which the reset truncates: no summary can
+// be read again, and its whole purpose is gone the moment the data is. The
+// agentic layer's judgements on those deliveries, anomaly and run_finding, are
+// left as the reset leaves every other session table: they are a record of what
+// was found, the incidents raised on them are retired by the agentic retention
+// sweep, and the orphan sweep removes them. jetsapi.purged_delivery is truncated
+// for the same reason as the summaries.
 func resetSessionTables(ctx context.Context, dbpool *pgxpool.Pool) error {
 	tx, err := dbpool.Begin(ctx)
 	if err != nil {
@@ -246,6 +275,27 @@ func resetSessionTables(ctx context.Context, dbpool *pgxpool.Pool) error {
 		return err
 	}
 	log.Printf("Archived %d pipeline_execution_status rows to pipeline_execution_status_archive", n)
+	var summaries bool
+	if err = tx.QueryRow(ctx, `SELECT to_regclass('jetsapi.claim_set_summary') IS NOT NULL`).Scan(&summaries); err != nil {
+		return fmt.Errorf("while looking for jetsapi.claim_set_summary: %v", err)
+	}
+	if summaries {
+		if err = truncate("claim_set_summary"); err != nil {
+			return err
+		}
+	}
+	// The record of the deleted first registrations (jets/sessionpurge) speaks
+	// of files in input_registry, truncated above, so a file registered after
+	// the reset is its delivery again.
+	var purged bool
+	if err = tx.QueryRow(ctx, `SELECT to_regclass('jetsapi.purged_delivery') IS NOT NULL`).Scan(&purged); err != nil {
+		return fmt.Errorf("while looking for jetsapi.purged_delivery: %v", err)
+	}
+	if purged {
+		if err = truncate("purged_delivery"); err != nil {
+			return err
+		}
+	}
 	if err = truncate("session_registry"); err != nil {
 		return err
 	}

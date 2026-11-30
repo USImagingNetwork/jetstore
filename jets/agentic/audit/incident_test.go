@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/artisoft-io/jetstore/jets/dbtest"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -97,8 +98,8 @@ func TestReadIncidentRequiresAnId(t *testing.T) {
 
 // insertIncident writes one incident directly. The shadow writer did not yet
 // exist, so the fixture is SQL — and this test says so rather than implying the
-// rows came from anywhere else, which is criterion 43's fourth clause and the
-// reason it is graded not met.
+// rows came from anywhere else, such as from a pipeline that ran: none ran
+// here.
 func insertIncident(t *testing.T, pool *pgxpool.Pool, id, session, locus, classification, status string,
 	stepRef *string, shard *int64, confounders []string, detected time.Time) {
 	t.Helper()
@@ -250,17 +251,9 @@ func TestListIncidentsFiltersByStatusAndCountsHypotheses(t *testing.T) {
 // deployment older than these tables looks like, and asserts the error a screen can act
 // on rather than the string a screen would otherwise print.
 func TestListIncidentsReportsAnUnmigratedDatabase(t *testing.T) {
-	pool := testPool(t) // skips without a DSN, and installs the schema in the *other* database
+	testPool(t) // skips without a DSN, and installs the schema in the *other* database
 	ctx := context.Background()
-	name := fmt.Sprintf("ae1_nomigration_%d", time.Now().UnixNano())
-	if _, err := pool.Exec(ctx, "CREATE DATABASE "+name); err != nil {
-		t.Fatalf("creating %s: %v", name, err)
-	}
-	t.Cleanup(func() {
-		if _, err := pool.Exec(context.Background(), "DROP DATABASE IF EXISTS "+name); err != nil {
-			t.Logf("dropping %s: %v", name, err)
-		}
-	})
+	name := dbtest.CreateDatabase(t, "nomigration_test")
 	cfg, err := pgxpool.ParseConfig(os.Getenv("JETS_TEST_DSN"))
 	if err != nil {
 		t.Fatal(err)

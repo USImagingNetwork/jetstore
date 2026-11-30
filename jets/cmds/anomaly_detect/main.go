@@ -4,8 +4,14 @@
 // It is the "Go emitter" half of the agentic layer's detection design:
 // the detectors are two SQL reads and a predicate each, and this is the process
 // that runs them. Two detectors — an output count
-// that collapsed relative to its input, and a step that failed having
-// previously succeeded on the same source.
+// that collapsed relative to what the same step usually writes for what it reads,
+// and a step that failed having previously succeeded on the same source.
+//
+// The volume detector judges each (client, process, step) against the median
+// ratio of its own recent runs, and applies an absolute floor only to a step with
+// too little history; the -volume-* flags and -min-ratio set both, and their
+// defaults are unsourced. Its generation is set apart from step regression's, so
+// that the change of basis re-judges volume without re-emitting step regression.
 //
 // Usage:
 //
@@ -20,10 +26,11 @@
 //
 // It refuses to run when jetsapi.anomaly is absent, naming the migration.
 // The table is created by `update_db -migrateDb`, which calls
-// audit.InstallSchema (jets/update_db/main.go:71), and it was absent from all
-// four production environments measured on 2026-08-25 — so the first symptom
-// of running this against an unmigrated deployment would be an insert failing
-// on a missing relation, which reads as a defect in a detector.
+// audit.InstallSchema from MigrateSystemTables (jets/migratedb/migrate.go),
+// and it was absent from all four production environments measured on
+// 2026-08-25 — so the first symptom of running this against an unmigrated
+// deployment would be an insert failing on a missing relation, which reads as
+// a defect in a detector.
 //
 // And it refuses to run the step-regression detector with -baseline 0, rather
 // than comparing against an empty history. A step with no baseline is not a
@@ -61,10 +68,19 @@ var (
 	session  = flag.String("session", "", "restrict to one run; the baseline is never restricted with it")
 	dryRun   = flag.Bool("dry-run", false, "report what would be written and write nothing")
 
-	minRatio     = flag.Float64("min-ratio", 0.5, "volume collapse fires below this output/input ratio")
-	minInput     = flag.Int64("min-input", 1000, "volume collapse ignores workers that read fewer rows than this")
+	// The volume detector's thresholds. Each step is judged against its own
+	// history, and the floor applies only to a step with too little of it
+	// (observe.VolumeCollapse). Every default is unsourced, as the floor was:
+	// see the file comment of jets/agentic/observe/detect.go.
+	minRatio          = flag.Float64("min-ratio", 0.5, "volume collapse: the absolute floor on the output/input ratio, applied only to a step with fewer than -volume-min-prior-runs prior runs")
+	minInput          = flag.Int64("min-input", 1000, "volume collapse ignores workers that read fewer rows than this, and runs of a step that read fewer in all")
+	volumeHistoryRuns = flag.Int("volume-history-runs", 10, "volume collapse: how many of a step's most recent prior runs its baseline is the median of")
+	volumeMinPrior    = flag.Int("volume-min-prior-runs", 3, "volume collapse: how many prior runs a step needs before it is judged against its own history rather than the floor")
+	volumeMaxDrop     = flag.Float64("volume-drop", 0.5, "volume collapse fires when a step's ratio falls this far below its own median: 0.5 fires below half of it")
+	volumeGeneration  = flag.Int("volume-generation", 2, "volume collapse generation; 2 is the first to judge a step against its own history, so it re-judges the rows generation 1 judged")
+
 	minPriorRuns = flag.Int64("min-prior-runs", 3, "step regression needs at least this many prior runs in the baseline")
-	generation   = flag.Int("generation", 1, "detector generation; bumping it re-emits over rows already judged")
+	generation   = flag.Int("generation", 2, "step regression generation; bumping it re-emits over rows already judged (2: each step judged against its own main input source's runs)")
 
 	usingSshTunnel = flag.Bool("usingSshTunnel", false, "connect to the database through an open ssh tunnel")
 )
@@ -97,6 +113,7 @@ type summary struct {
 	Truncated      bool           `json:"truncated"`
 	BaselineRead   bool           `json:"baselineRead"`
 	Baselines      int            `json:"baselines"`
+	VolumeSteps    int            `json:"volumeSteps"`
 	Found          int            `json:"anomaliesFound"`
 	Written        int            `json:"anomaliesWritten"`
 	Already        int            `json:"anomaliesAlreadyRecorded"`
@@ -123,8 +140,9 @@ func doJob(ctx context.Context, db *pgxpool.Pool, sum *summary) error {
 
 	// What the deployment's own retention has left, said before anything is
 	// judged: a quiet window and a purged one look the same in the output.
-	log.Printf("record: %d run headers, oldest %s; oldest worker row %s; purge regime %q",
-		ev.Extent.Headers, stamp(ev.Extent.OldestHeader), stamp(ev.Extent.OldestWorker), ev.Extent.Regime())
+	log.Printf("record: %d run headers, %d of them archived with their deleted sessions, oldest %s; "+
+		"oldest worker row %s; purge regime %q",
+		ev.Extent.Headers, ev.Extent.Archived, stamp(ev.Extent.OldestHeader), stamp(ev.Extent.OldestWorker), ev.Extent.Regime())
 	log.Printf("window: %d worker rows since %s, %d of them with no surviving run header",
 		len(ev.Workers.Rows), detect.Since.Format(time.RFC3339), ev.Workers.Headerless)
 	if ev.Workers.Truncated {
@@ -135,8 +153,22 @@ func doJob(ctx context.Context, db *pgxpool.Pool, sum *summary) error {
 			"which DAG edge lost rows; every volume anomaly carries cross_step_join_unavailable")
 	}
 
-	found := append([]observe.Anomaly(nil),
-		observe.VolumeCollapse{MinRatio: *minRatio, MinInput: *minInput, Generation: *generation}.Detect(ev)...)
+	volume := observe.VolumeCollapse{
+		MinRatio:     *minRatio,
+		MinInput:     *minInput,
+		HistoryRuns:  *volumeHistoryRuns,
+		MinPriorRuns: *volumeMinPrior,
+		MaxDrop:      *volumeMaxDrop,
+		Generation:   *volumeGeneration,
+	}
+	if err := volume.ReadHistory(ctx, db, ev); err != nil {
+		return err
+	}
+	sum.VolumeSteps = len(ev.Volume.Runs)
+	log.Printf("volume: history read for %d steps, judged against the median of up to %d prior runs, "+
+		"the floor of %.2f only where a step has fewer than %d", len(ev.Volume.Runs), volume.HistoryRuns,
+		volume.MinRatio, volume.MinPriorRuns)
+	found := append([]observe.Anomaly(nil), volume.Detect(ev)...)
 	if ev.Prior != nil {
 		reg, err := observe.StepRegression{MinPriorRuns: *minPriorRuns, Generation: *generation}.Detect(ev)
 		if err != nil {
@@ -145,7 +177,7 @@ func doJob(ctx context.Context, db *pgxpool.Pool, sum *summary) error {
 		found = append(found, reg...)
 		sum.BaselineRead = true
 		sum.Baselines = len(ev.Prior.Baselines)
-		log.Printf("baseline: %d (client, process, object type, step) baselines over %s, %d worker rows "+
+		log.Printf("baseline: %d (client, process, object type, main input source, step) baselines over %s, %d worker rows "+
 			"excluded for having no run header", len(ev.Prior.Baselines), baseline.String(), ev.Prior.Headerless)
 	} else {
 		log.Printf("baseline: none read, so the step-regression detector did not run")

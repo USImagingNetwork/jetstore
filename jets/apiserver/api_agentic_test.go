@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/artisoft-io/jetstore/jets/agentic/audit"
+	"github.com/artisoft-io/jetstore/jets/agentic/feedsummary"
 )
 
 // fakeOps is a scripted agenticOps. Every field is optional; an action that
@@ -68,13 +69,33 @@ type fakeOps struct {
 	verdictClassificationBefore string
 	verdictRunRef               string
 
+	// The feed incident summary: which incidents were summarised, and an
+	// error to return instead of a summary.
+	summaryAsked []string
+	summaryErr   error
+
+	// The inputs registered under an incident's session, keyed by session, and
+	// an error to return instead.
+	inputs    map[string][]audit.IncidentInput
+	inputsErr error
+
 	// The Detection screen; its methods are in
 	// api_agentic_detection_test.go.
 	detection detectionFake
+
+	// A session's incidents and a feed incident's condition; their methods
+	// are in api_agentic_condition_test.go.
+	condition conditionFake
+
+	// page captures the page a list was asked for; spans are what
+	// IncidentSpans answers per incident, one session each when absent.
+	page  audit.ListPage
+	spans map[string]IncidentSpan
 }
 
-func (f *fakeOps) ListProposals(context.Context, []string, int) ([]audit.ProposalSummary, error) {
-	return f.proposals, nil
+func (f *fakeOps) ListProposals(_ context.Context, _ []string, page audit.ListPage) ([]audit.ProposalSummary, int, error) {
+	f.page = page
+	return f.proposals, len(f.proposals), nil
 }
 func (f *fakeOps) ReadProposal(_ context.Context, id string) (*audit.Proposal, error) {
 	if f.proposalErr != nil {
@@ -108,12 +129,37 @@ func (f *fakeOps) RecordApproval(_ context.Context, a *audit.Approval) (int, err
 	return 7, nil
 }
 
-func (f *fakeOps) ListIncidents(_ context.Context, statuses []string, _ int) ([]audit.IncidentSummary, error) {
+func (f *fakeOps) ListIncidents(_ context.Context, statuses []string, page audit.ListPage) ([]audit.IncidentSummary, int, error) {
 	f.statusFilter = statuses
+	f.page = page
 	if f.incidentErr != nil {
-		return nil, f.incidentErr
+		return nil, 0, f.incidentErr
 	}
-	return f.incidents, nil
+	return f.incidents, len(f.incidents), nil
+}
+func (f *fakeOps) IncidentSpans(_ context.Context, incs []audit.IncidentSummary) (map[string]IncidentSpan, error) {
+	out := map[string]IncidentSpan{}
+	for _, i := range incs {
+		if sp, ok := f.spans[i.IncidentId]; ok {
+			out[i.IncidentId] = sp
+		} else {
+			out[i.IncidentId] = IncidentSpan{First: i.DetectedAt, Last: i.DetectedAt, Count: 1}
+		}
+	}
+	return out, nil
+}
+func (f *fakeOps) FeedIncidentSummary(_ context.Context, inc *audit.Incident) (*feedsummary.Summary, error) {
+	f.summaryAsked = append(f.summaryAsked, inc.IncidentId)
+	if f.summaryErr != nil {
+		return nil, f.summaryErr
+	}
+	return &feedsummary.Summary{Text: "rendered " + inc.IncidentId, RenderedBy: feedsummary.RenderedBy}, nil
+}
+func (f *fakeOps) IncidentInputs(_ context.Context, sessionID string) ([]audit.IncidentInput, error) {
+	if f.inputsErr != nil {
+		return nil, f.inputsErr
+	}
+	return f.inputs[sessionID], nil
 }
 func (f *fakeOps) ReadIncident(_ context.Context, id string, phi audit.PHIAccess) (*audit.Incident, error) {
 	f.phiSeen = phi
@@ -452,10 +498,10 @@ func TestListIncidentsCarriesBothTaxonomiesAndTheVocabulary(t *testing.T) {
 	if shard, ok := row["shardRef"].(*int64); !ok || shard == nil || *shard != 0 {
 		t.Errorf("shardRef %v, want a pointer to 0 — shard 0 is a shard", row["shardRef"])
 	}
-	// The nine loci come from the server so the screen's legend cannot drift
+	// The thirteen loci come from the server so the screen's legend cannot drift
 	// from the CHECK the rows are written against.
-	if loci, ok := res["loci"].([]string); !ok || len(loci) != 9 {
-		t.Errorf("loci %v, want the nine", res["loci"])
+	if loci, ok := res["loci"].([]string); !ok || len(loci) != 13 {
+		t.Errorf("loci %v, want the thirteen", res["loci"])
 	}
 	if st, ok := res["incidentStatuses"].([]string); !ok || len(st) != 11 {
 		t.Errorf("incidentStatuses %v, want the eleven", res["incidentStatuses"])
@@ -862,5 +908,78 @@ func TestGetIncidentOffersNothingOnATerminalStatus(t *testing.T) {
 	}
 	if got := res["permittedTransitions"].([]string); len(got) != 0 {
 		t.Errorf("a closed incident offers %v", got)
+	}
+}
+
+// A feed incident carries its rendered summary; a run incident asks for none;
+// and a summary that cannot be rendered leaves the incident readable, with
+// the reason beside it.
+func TestGetIncidentCarriesAFeedIncidentsSummary(t *testing.T) {
+	feed := &audit.Incident{IncidentSummary: audit.IncidentSummary{IncidentId: "inc_1_delivery_overdue",
+		SessionId: "1", Locus: "delivery_overdue", Status: audit.IncidentDiagnosed}}
+	ops := &fakeOps{incident: feed}
+	res, code, err := dispatch(t, ops, &AgenticAction{Action: "get_incident", IncidentId: feed.IncidentId}, "a@b")
+	if err != nil || code != 200 {
+		t.Fatalf("code %d, err %v", code, err)
+	}
+	inc := res["incident"].(map[string]any)
+	sum, ok := inc["summary"].(map[string]any)
+	if !ok {
+		t.Fatalf("a feed incident carries no summary: %v", inc)
+	}
+	if sum["text"] != "rendered inc_1_delivery_overdue" || sum["renderedBy"] != feedsummary.RenderedBy {
+		t.Errorf("summary %v", sum)
+	}
+
+	run := &audit.Incident{IncidentSummary: audit.IncidentSummary{IncidentId: "inc_2_worker_failed",
+		SessionId: "2", Locus: "worker_failed", Status: audit.IncidentDiagnosed}}
+	ops = &fakeOps{incident: run}
+	res, _, err = dispatch(t, ops, &AgenticAction{Action: "get_incident", IncidentId: run.IncidentId}, "a@b")
+	if err != nil {
+		t.Fatal(err)
+	}
+	inc = res["incident"].(map[string]any)
+	if _, ok := inc["summary"]; ok || len(ops.summaryAsked) != 0 {
+		t.Errorf("a run incident was summarised: %v", inc)
+	}
+
+	ops = &fakeOps{incident: feed, summaryErr: errors.New("the profile table is not deployed")}
+	res, code, err = dispatch(t, ops, &AgenticAction{Action: "get_incident", IncidentId: feed.IncidentId}, "a@b")
+	if err != nil || code != 200 {
+		t.Fatalf("a summary that cannot be rendered failed the read: code %d, err %v", code, err)
+	}
+	inc = res["incident"].(map[string]any)
+	if inc["summaryError"] != "the profile table is not deployed" {
+		t.Errorf("the reason is not carried: %v", inc)
+	}
+}
+
+// The incident detail carries each file key registered under the incident's
+// session and its source type, which is how a person finds the incident's
+// pipeline runs; an input that cannot be read leaves an empty list, not a
+// failed read.
+func TestGetIncidentCarriesTheSessionsInputs(t *testing.T) {
+	feed := &audit.Incident{IncidentSummary: audit.IncidentSummary{IncidentId: "inc_7_delivery_departs_profile",
+		SessionId: "7", Locus: "delivery_departs_profile", Status: audit.IncidentDiagnosed}}
+	ops := &fakeOps{incident: feed, inputs: map[string][]audit.IncidentInput{
+		"7": {{FileKey: "client=A/object_type=Claim/2026-05-12.csv", SourceType: "file"}},
+	}}
+	res, code, err := dispatch(t, ops, &AgenticAction{Action: "get_incident", IncidentId: feed.IncidentId}, "a@b")
+	if err != nil || code != 200 {
+		t.Fatalf("code %d, err %v", code, err)
+	}
+	got := res["incident"].(map[string]any)["inputs"]
+	want := []map[string]any{{"fileKey": "client=A/object_type=Claim/2026-05-12.csv", "sourceType": "file"}}
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Errorf("inputs %v, want %v", got, want)
+	}
+
+	ops = &fakeOps{incident: feed, inputsErr: errors.New("no input_registry")}
+	res, code, err = dispatch(t, ops, &AgenticAction{Action: "get_incident", IncidentId: feed.IncidentId}, "a@b")
+	if err != nil || code != 200 {
+		t.Fatalf("inputs that cannot be read failed the read: code %d, err %v", code, err)
+	}
+	if got := res["incident"].(map[string]any)["inputs"].([]map[string]any); len(got) != 0 {
+		t.Errorf("inputs %v, want none", got)
 	}
 }

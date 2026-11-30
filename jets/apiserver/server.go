@@ -250,7 +250,7 @@ func (server *Server) checkJetStoreSchema() error {
 // checkWorkspaceVersion is that everything. On 2026-09-05 at 08:31 its insert into
 // workspace_version raised SQLSTATE 42703 on workspace_name -- a column the same
 // release had added (`UpdateWorkspaceVersionDb`,
-// `jets/workspace/compile_workspace_utils.go:563`) -- and the apiserver did not
+// `jets/workspace/compile_workspace_utils.go`) -- and the apiserver did not
 // start.
 //
 // **It is one of three system tables read or written before the old migration
@@ -332,7 +332,9 @@ func (server *Server) checkDomainTablesVersion() error {
 	err := server.dbpool.QueryRow(context.Background(), stmt).Scan(&version)
 	switch {
 	case err != nil:
-		log.Println("JetStore version is not defined in jetstore_release table, rebuilding all tables and running workspace db init script")
+		// A new installation: the reset runs the base init (jets_init_db.sql, which
+		// seeds the roles) and the client scripts. See resetDomainTablesArgs.
+		log.Println("JetStore version is not defined in jetstore_release table, rebuilding all tables and running the base and workspace db init scripts")
 		_, _, err = server.ResetDomainTables(&PurgeDataAction{
 			Action:            "reset_domain_tables",
 			RunUiDbInitScript: true,
@@ -375,13 +377,34 @@ func (server *Server) checkWorkspaceVersion() error {
 	var err error
 	workspaceName := os.Getenv("WORKSPACE")
 
-	// Copy the workspace files to a stash location (needed when we delete/revert file changes)
-	// Skip when in globalDevMode
-	if !globalDevMode {
+	// Copy the workspace files to a stash location (needed when we delete/revert file changes).
+	//
+	// **In dev mode the stash is taken afresh, since 2026-11-27** (RefreshStash): a
+	// workstation keeps WORKSPACES_HOME across starts, so StashFiles alone would
+	// keep the first stash it ever took and a revert would bring back that start's
+	// file. Dev mode took no stash for that reason until then, and every revert was
+	// refused. The stack needs no clear: each start is a new container.
+	if globalDevMode {
+		err = wsfile.RefreshStash(workspaceName)
+	} else {
 		err = wsfile.StashFiles(workspaceName)
-		if err != nil {
-			//* TODO Log to a new workspace error table to report in UI
-			log.Printf("Error while stashing workspace file: %v", err)
+	}
+	if err != nil {
+		//* TODO Log to a new workspace error table to report in UI
+		log.Printf("Error while stashing workspace file: %v", err)
+	}
+
+	// Say which overrides of JetStore-owned assets hide a change JetStore has made
+	// to the asset since the override was saved: a start is when the
+	// installed version changes, a new image carrying a new install. The result is
+	// each override's status in the IDE's Workspace Changes list, and a warning
+	// here. Before the sync below on purpose: it reads the install's manifests,
+	// which no override writes, and its result does not depend on the sync.
+	if workspaceName != "" {
+		if assets, err := wsfile.CheckOverrideBases(server.dbpool, workspaceName); err != nil {
+			log.Printf("Error (ignored) while checking the overrides of JetStore assets: %v", err)
+		} else {
+			wsfile.LogOverrideBases(assets)
 		}
 	}
 

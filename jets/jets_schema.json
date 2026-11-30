@@ -676,6 +676,16 @@
         "isNotNull": true
       },
       {
+        "columnName": "feed_profile_json",
+        "description": "The feed's profile (jets/agentic/feedprofile): when deliveries are due, their expected size, the claim set and the thresholds the feed detectors judge against. NULL: the feed is not judged",
+        "dataType": "jsonb"
+      },
+      {
+        "columnName": "exclude_file_names_json",
+        "description": "File names register keys does not register, as a JSON array of substrings, for example [\"_trailer\"]: a file whose name (the last segment of its file key) contains one, case-sensitive, is staged in file_key_staging and skipped as excluded_file_key. NULL or [] excludes nothing",
+        "dataType": "text"
+      },
+      {
         "columnName": "schema_provider_json",
         "dataType": "text",
         "description": "Additional file config, with lesser priority than the other settings on this table."
@@ -889,6 +899,11 @@
         "dataType": "datetime",
         "default": "now()",
         "isNotNull": true
+      },
+      {
+        "columnName": "deleted_at",
+        "dataType": "datetime",
+        "description": "When a session deletion (jets/sessionpurge: the retention purge or a user's Delete) marked the registration deleted; NULL while it is live. A deleted session's registrations are marked, not deleted, and kept indefinitely: a run that read the session still resolves its input (schema_provider_json, its source), and a file registered again after its first registration was deleted is still known to have arrived before. The view jetsapi.input_registry_live (jets_init_db.sql) holds the live rows; a reader of current registrations reads it, a reader of what a run read reads this table. A reset of the domain tables truncates the table, marked rows included."
       }
     ],
     "indexes": [
@@ -1089,13 +1104,13 @@
       {
         "columnName": "devmode_code",
         "dataType": "text",
-        "default": "'run_server_reports'",
+        "default": "'run_cpipes_reports'",
         "isNotNull": true
       },
       {
         "columnName": "state_machine_name",
         "dataType": "text",
-        "default": "'serverv2SM'",
+        "default": "'cpipesSM'",
         "isNotNull": true
       },
       {
@@ -1491,6 +1506,30 @@
         "columnName": "workspace_version",
         "description": "The compiled workspace version in force when the run was submitted, MAX(version) of jetsapi.workspace_version. Binds a run to the compiled artefact it ran under; it is not a git commit.",
         "dataType": "text"
+      },
+      {
+        "columnName": "main_input_records_count",
+        "description": "The records read from the run's main input: the sum of input_records_count over the run's pipeline_execution_details rows of step reducing00, the count start_reducing_cp passes on as main_input_row_count. Written when the run ends; NULL for a run that has not ended or recorded no reducing00 row.",
+        "dataType": "long"
+      },
+      {
+        "columnName": "input_span_days",
+        "description": "Days from the earliest to the latest value of the column a map_record step names in map_record_config.calculate_span_of, over the records that step mapped on every node. Written when the run ends; NULL when no step of the run names a span column or no mapped record carried a date in it.",
+        "dataType": "int"
+      },
+      {
+        "columnName": "input_core_span_days",
+        "description": "Days from the nearest-rank 1st percentile to the 99th percentile date of the span column, over the records with a date that the run's map_record step mapped on every node, as delivered, before any retain window. Merged from the nodes' input_span_day_counts when the run ends; NULL when input_span_days is.",
+        "dataType": "int"
+      },
+      {
+        "columnName": "dropped_records_count",
+        "description": "The records the run's map_record retain window dropped: the sum, over the nodes not in progress, of dropped_no_date_count, dropped_before_window_count and dropped_after_window_count. Written when the run ends; NULL when no step of the run names a retain window, 0 when the window dropped nothing.",
+        "dataType": "long"      },
+      {
+        "columnName": "skipped_steps",
+        "description": "The steps of a compute pipes run that a start passed over, in the order it did, separated by ' | ': each '<step index> <step name> (<step id>): <reason>', the reason 'empty stage' (the step's input stage had no partitions) or 'when false' (the step's when was not realised). NULL when the run skipped no step.",
+        "dataType": "text"
       }
     ],
     "indexes": [
@@ -1526,7 +1565,8 @@
       {
         "columnName": "status",
         "dataType": "text",
-        "default": "'in-progress'",
+        "default": "'registering'",
+        "description": "registering while the map's steps register, then in_progress, then completed when its post map pipeline starts (since release 4.1.26), or failed (jets/datatable, ProcessCoordinatorMapRegisterSchemaEvent, claimPostMapStart). Every writer names it; until release 4.1.25 the default was 'in-progress', a value no code writes or reads, and a database created before then keeps that default, which nothing relies on",
         "isNotNull": true
       },
       {
@@ -1540,6 +1580,13 @@
         "dataType": "text",
         "default": "''",
         "description": "This is the post process schema event",
+        "isNotNull": true
+      },
+      {
+        "columnName": "created_at",
+        "dataType": "datetime",
+        "default": "now()",
+        "description": "When the map was registered; no writer names it. The purge deletes a map no session refers to once it is older than RETENTION_DAYS (jets/sessionpurge, PurgeUnreferencedRequests). Added in release 4.1.26: a map registered before then reads the time its database was migrated",
         "isNotNull": true
       }
     ]
@@ -1678,7 +1725,13 @@
       },
       {
         "columnName": "cpipes_step_id",
+        "description": "The step the worker ran, by what it reads: the read_step_id of its main input channel, or the channel's name when it reads the stage by file_key; reducing00 for the sharding step.",
         "dataType": "text"
+      },
+      {
+        "columnName": "cpipes_step_index",
+        "description": "The worker's step by its position in the pipeline's list of steps, the sharding step 0. NULL for rows written before the column, or by a node whose config carries no step index.",
+        "dataType": "int"
       },
       {
         "columnName": "status",
@@ -1711,6 +1764,56 @@
       },
       {
         "columnName": "output_records_count",
+        "dataType": "int"
+      },
+      {
+        "columnName": "input_span_column",
+        "description": "The column this node's map_record step named in map_record_config.calculate_span_of; NULL when none did.",
+        "dataType": "text"
+      },
+      {
+        "columnName": "input_span_min",
+        "description": "The earliest date this node's map_record step mapped into input_span_column; NULL when none.",
+        "dataType": "date"
+      },
+      {
+        "columnName": "input_span_max",
+        "description": "The latest date this node's map_record step mapped into input_span_column; NULL when none.",
+        "dataType": "date"
+      },
+      {
+        "columnName": "input_span_day_counts",
+        "description": "How many dates this node's map_record step mapped into input_span_column on each day, as a JSON object from YYYY-MM-DD to a count; the run's input_core_span_days is read from it. NULL when none.",
+        "dataType": "jsonb"
+      },
+      {
+        "columnName": "retain_window_column",
+        "description": "The column this node's map_record step named in map_record_config.retain_window; NULL when none did.",
+        "dataType": "text"
+      },
+      {
+        "columnName": "retain_window_days_before",
+        "description": "The retain window's days before the file date, $DATE_FILE_KEY, once its env vars were substituted; NULL when no window.",
+        "dataType": "int"
+      },
+      {
+        "columnName": "retain_window_days_after",
+        "description": "The retain window's days after the file date, once its env vars were substituted; NULL when no window.",
+        "dataType": "int"
+      },
+      {
+        "columnName": "dropped_no_date_count",
+        "description": "The records this node's retain window dropped because retain_window_column carried no date; NULL when no window.",
+        "dataType": "int"
+      },
+      {
+        "columnName": "dropped_before_window_count",
+        "description": "The records this node's retain window dropped as dated before the window; NULL when no window.",
+        "dataType": "int"
+      },
+      {
+        "columnName": "dropped_after_window_count",
+        "description": "The records this node's retain window dropped as dated after the window; NULL when no window.",
         "dataType": "int"
       },
       {
@@ -1987,6 +2090,65 @@
   },
   {
     "schemaName": "jetsapi",
+    "tableName": "error_code_catalogue",
+    "description": "A workspace's error codes: one row per code a process_errors message gets, matched on the message's head once the operator's fixed prefix is stripped (jets:exception caught: for a rule exception, map_record: for map_record). Filled by the workspace's base init script, never by JetStore. JetStore's own messages have fixed codes in jets/errorcode and need no row; a row with source jetstore and a fixed code's operator_type and match_prefix overrides its threshold or kind. The row with operator_type '*' and an empty match_prefix is the workspace default.",
+    "columns": [
+      {
+        "columnName": "operator_type",
+        "dataType": "text",
+        "isNotNull": true,
+        "description": "The operator whose messages the row matches, as process_errors.operator_type spells it (jetrules, map_record, ...), or * for the workspace default row."
+      },
+      {
+        "columnName": "match_prefix",
+        "dataType": "text",
+        "isNotNull": true,
+        "default": "''",
+        "description": "The head a message starts with after the operator's fixed prefix: for a rule, the literal before + ?value. Literal; the longest matching row wins. For map_record it may also name a configured err_msg, which follows the column and its position. Empty in the default row."
+      },
+      {
+        "columnName": "code",
+        "dataType": "text",
+        "description": "The short name shown for the message. Null takes match_prefix trimmed of trailing colons, commas and spaces."
+      },
+      {
+        "columnName": "kind",
+        "dataType": "text",
+        "isNotNull": true,
+        "default": "'error'",
+        "description": "error, or debug for a raise made only while debugging, which is counted and never reported."
+      },
+      {
+        "columnName": "report_threshold",
+        "dataType": "int",
+        "description": "Stored rows of the code in one run at or above which it is reported; a lower bound, since an operator instance stops storing rows at its max_error_count. Null takes the default row's, else 1."
+      },
+      {
+        "columnName": "source",
+        "dataType": "text",
+        "isNotNull": true,
+        "description": "rules, pipeline_config, or jetstore for a row overriding one of JetStore's fixed codes."
+      },
+      {
+        "columnName": "source_ref",
+        "dataType": "text",
+        "description": "Where the code comes from: the rule file and rule name, or the pipeline configuration key."
+      },
+      {
+        "columnName": "description",
+        "dataType": "text",
+        "description": "Optional text for the person reading the failure."
+      }
+    ],
+    "tableConstraints": [
+      {
+        "name": "error_code_catalogue_unique_cstraint",
+        "definition": "CONSTRAINT error_code_catalogue_unique_cstraint UNIQUE (operator_type, match_prefix)"
+      }
+    ]
+  },
+  {
+    "schemaName": "jetsapi",
     "tableName": "compute_pipes_shard_registry",
     "description": "Assignment of files to node for processing. Shard (legacy name) makes reference to a node in the cluster.",
     "columns": [
@@ -2254,6 +2416,11 @@
         "isNotNull": true
       },
       {
+        "columnName": "cpipes_step_index",
+        "description": "The step by its position in the pipeline's list of steps, the sharding step 0, as pipeline_execution_details.cpipes_step_index. NULL for rows written before the column, and for a step whose worker rows carry no step index.",
+        "dataType": "int"
+      },
+      {
         "columnName": "cpipes_step_id",
         "dataType": "text",
         "isNotNull": true
@@ -2464,6 +2631,11 @@
         "dataType": "datetime",
         "default": "now()",
         "isNotNull": true
+      },
+      {
+        "columnName": "table_data_purged_at",
+        "description": "When the purge deleted the session's rows from the domain tables and process_errors, on DOMAIN_TABLES_RETENTION_DAYS, keeping the session itself; null while they are kept. A session marked is never selected again (sessionpurge.PurgeTableData).",
+        "dataType": "timestamptz"
       }
     ],
     "indexes": [
@@ -2561,6 +2733,53 @@
       {
         "indexName": "session_deletion_completed_at_idx",
         "indexDef": "INDEX session_deletion_completed_at_idx ON jetsapi.session_deletion (completed_at)"
+      }
+    ]
+  },
+  {
+    "schemaName": "jetsapi",
+    "tableName": "purged_delivery",
+    "description": "One row per file whose first registration a session deletion removed: the table and file key of the input_registry row, and when it first arrived. Written by jets/sessionpurge in the deleted session's own transaction, by the retention purge and by a user's Delete alike, so that a later registration of the same file stays re-processing rather than becoming the file's delivery. Read by the feed detectors (jets/agentic/observe): a registration is a delivery when it is the first surviving registration of its file key and no row here records an earlier first registration of the same table and file key. Kept for twice RETENTION_DAYS counted from first_arrival, the file's arrival, not from purged_at, which a later deletion rewrites: the retention purge (jets/purge_database) deletes older rows, so a file registered again more than twice RETENTION_DAYS after its first delivery is judged a new delivery. About 0.5 KB a row with its unique index. A reset of the domain tables truncates it.",
+    "columns": [
+      {
+        "columnName": "table_name",
+        "dataType": "text",
+        "isNotNull": true
+      },
+      {
+        "columnName": "file_key",
+        "dataType": "text",
+        "isNotNull": true
+      },
+      {
+        "columnName": "first_session_id",
+        "dataType": "text",
+        "isNotNull": true,
+        "description": "The session of the first registration removed. Read as Unix milliseconds it is the file's arrival, as the feed detectors read a registration's."
+      },
+      {
+        "columnName": "first_arrival",
+        "dataType": "timestamptz",
+        "isNotNull": true,
+        "description": "first_session_id as a time, for a reader."
+      },
+      {
+        "columnName": "deletion_reason",
+        "dataType": "text",
+        "isNotNull": true,
+        "description": "The reason of the deletion that removed it: retention, orphan or user."
+      },
+      {
+        "columnName": "purged_at",
+        "dataType": "timestamptz",
+        "default": "now()",
+        "isNotNull": true
+      }
+    ],
+    "tableConstraints": [
+      {
+        "name": "purged_delivery_file_uk",
+        "definition": "CONSTRAINT purged_delivery_file_uk UNIQUE (table_name, file_key)"
       }
     ]
   },
@@ -2675,6 +2894,31 @@
         "dataType": "text"
       },
       {
+        "columnName": "main_input_records_count",
+        "description": "As pipeline_execution_status.main_input_records_count.",
+        "dataType": "long"
+      },
+      {
+        "columnName": "input_span_days",
+        "description": "As pipeline_execution_status.input_span_days.",
+        "dataType": "int"
+      },
+      {
+        "columnName": "input_core_span_days",
+        "description": "As pipeline_execution_status.input_core_span_days.",
+        "dataType": "int"
+      },
+      {
+        "columnName": "dropped_records_count",
+        "description": "As pipeline_execution_status.dropped_records_count.",
+        "dataType": "long"
+      },
+      {
+        "columnName": "skipped_steps",
+        "description": "As pipeline_execution_status.skipped_steps.",
+        "dataType": "text"
+      },
+      {
         "columnName": "archived_at",
         "dataType": "datetime",
         "default": "now()",
@@ -2740,9 +2984,9 @@
       {
         "columnName": "status",
         "dataType": "text",
-        "deprecated": true,
         "default": "''",
-        "isNotNull": true
+        "isNotNull": true,
+        "description": "Empty, except for an override of a JetStore-owned asset since release 4.1.25: whether JetStore has changed the asset since the override was saved (jets/datatable/wsfile/override_base.go), set by the save and at each apiserver start. Shown by the IDE's Workspace Changes list as Change Status."
       },
       {
         "columnName": "user_email",
@@ -2770,6 +3014,48 @@
       {
         "name": "workspace_changes_unique_cstraint",
         "definition": "CONSTRAINT workspace_changes_unique_cstraint UNIQUE (workspace_name, file_name)"
+      }
+    ]
+  },
+  {
+    "schemaName": "jetsapi",
+    "tableName": "workspace_override_base",
+    "description": "One row per override of a JetStore-owned asset (a workspace_changes row whose file the last install recorded in its directory's jets_assets_manifest.json): the SHA-256 of the asset as installed when the override was first saved, its base. Each apiserver start compares the base with the asset installed now, and sets the override's workspace_changes.status to say when JetStore has changed the asset under it. change_key is the workspace_changes row's key: a re-save of the override keeps its base, a new override of the file takes a new one, and a row whose override is gone is deleted at the next start. Written by jets/datatable/wsfile (override_base.go). A few rows per workspace.",
+    "columns": [
+      {
+        "columnName": "workspace_name",
+        "dataType": "text",
+        "isNotNull": true
+      },
+      {
+        "columnName": "file_name",
+        "dataType": "text",
+        "isNotNull": true,
+        "description": "The workspace-relative path, as in workspace_changes."
+      },
+      {
+        "columnName": "change_key",
+        "dataType": "int",
+        "isNotNull": true,
+        "description": "The key of the workspace_changes row this base belongs to."
+      },
+      {
+        "columnName": "asset_sha256",
+        "dataType": "text",
+        "isNotNull": true,
+        "description": "The installed asset's SHA-256, in hex, as the manifest records it, when the override was first saved."
+      },
+      {
+        "columnName": "recorded_at",
+        "dataType": "timestamptz",
+        "default": "now()",
+        "isNotNull": true
+      }
+    ],
+    "tableConstraints": [
+      {
+        "name": "workspace_override_base_file_uk",
+        "definition": "CONSTRAINT workspace_override_base_file_uk UNIQUE (workspace_name, file_name)"
       }
     ]
   },

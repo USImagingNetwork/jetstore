@@ -457,10 +457,8 @@ func NewJetstoreOneStack(scope constructs.Construct, id string, props *jetstores
 		// Needed to use ALL resources to avoid circular depedency
 		Resources: jsii.Strings("*"),
 		// Resources: &[]*string{
-		// 	jsComp.LoaderSM.StateMachineArn(),
-		// 	jsComp.ServerSM.StateMachineArn(),
-		// 	jsComp.Serverv2SM.StateMachineArn(),
 		// 	jsComp.CpipesSM.StateMachineArn(),
+		// 	jsComp.CpipesNativeSM.StateMachineArn(),
 		// 	jsComp.ReportsSM.StateMachineArn(),
 		// },
 	}))
@@ -469,10 +467,8 @@ func NewJetstoreOneStack(scope constructs.Construct, id string, props *jetstores
 		// Needed to use ALL resources to avoid circular depedency
 		Resources: jsii.Strings("*"),
 		// Resources: &[]*string{
-		// 	jsComp.LoaderSM.StateMachineArn(),
-		// 	jsComp.ServerSM.StateMachineArn(),
-		// 	jsComp.Serverv2SM.StateMachineArn(),
 		// 	jsComp.CpipesSM.StateMachineArn(),
+		// 	jsComp.CpipesNativeSM.StateMachineArn(),
 		// 	jsComp.ReportsSM.StateMachineArn(),
 		// },
 	}))
@@ -498,6 +494,9 @@ func NewJetstoreOneStack(scope constructs.Construct, id string, props *jetstores
 	// Add the ELB alerts
 	jetstorestack.AddElbAlarms(stack, "UiElb", jsComp.UiLoadBalancer, alarmAction, props)
 	jetstorestack.AddJetStoreAlarms(stack, alarmAction, props)
+
+	// Add an Errors alarm on each Lambda that runs unattended, once every Lambda is built
+	jsComp.AddLambdaErrorAlarms(stack, alarmAction, props)
 
 	// Add the RDS alerts
 	jetstorestack.AddRdsAlarms(stack, jsComp.RdsCluster, alarmAction, props)
@@ -600,13 +599,17 @@ func NewJetstoreOneStack(scope constructs.Construct, id string, props *jetstores
 // JETS_ELB_NO_ALL_INCOMING UI ELB SG w/o all incoming traffic (not required unless JETS_ELB_INTERNET_FACING==true, default false, values: true, false)
 // JETS_GIT_ACCESS (optional) value is list of SCM e.g. 'github,bitbucket'. **Synth-time only:
 //	no container receives it.** It is read once, by NewGitAccessSecurityGroup
-//	(stack/jetstore_github.go:71), to add egress rules to those providers' address ranges: one
+//	(stack/jetstore_github.go:147), to add egress rules to those providers' address ranges: one
 //	os.Getenv in the whole CDK app besides the synth log below, measured 2026-09-07, and no
 //	task definition's environment map carries the name -- so the apiserver cannot read it and
 //	does not change what it does when it is unset. This is worth stating because "deployed
 //	without JETS_GIT_ACCESS" reads as a statement about the runtime and is a statement about
 //	the network: it decides whether a git operation could reach a host, not whether one is
 //	attempted. The runtime switch is JETS_NO_GIT_ACCESS below.
+// GITHUB_TOKEN (optional, synth-time only) with JETS_GIT_ACCESS naming github, authenticates the
+//	GET https://api.github.com/meta that lists GitHub's git CIDRs. Unauthenticated, that request is
+//	limited to 60 an hour per IP address, which a shared CI runner can exhaust; the synth then stops
+//	with GitHub's 403 message and when the limit resets. Its value is never logged.
 // JETS_IMAGE_TAG (required)
 // CPIPES_IMAGE_TAG (required for cpipes server)
 // DEPLOY_CPIPES_NATIVE (optional, values: TRUE, 1, case-insensitive) builds cpipesNativeSM and its
@@ -686,7 +689,8 @@ func NewJetstoreOneStack(scope constructs.Construct, id string, props *jetstores
 // JETS_S3_KMS_KEY_ARN (optional, default to account default KMS key) Server side encryption of s3 objects
 // JETS_SECRETS_ROTATION_DAYS (required, nbr of days to trigger secret rotation, default 30 days)
 // JETS_SENTINEL_FILE_NAME (optional, fixed file name for multipart sentinel file - file of size 0)
-// JETS_SNS_ALARM_TOPIC_ARN (optional, sns topic for sending alarm)
+// JETS_SNS_ALARM_TOPIC_ARN (optional but recommended, sns topic every alarm sends to, the Lambda Errors
+//   alarms included; unset, the alarms exist and notify nobody)
 // JETS_SQS_REGISTER_KEY_LAMBDA_ENTRY (optional, path to handler code for sqs register key lambda)
 // JETS_API_GATEWAY_LAMBDA_ENTRY (optional, path to handler code for api gateway lambda)
 // JETS_API_GATEWAY_EXEC_ROLE_NAME (optional, exec role of api gateway, required when api gateway is deployed)
@@ -743,7 +747,8 @@ func NewJetstoreOneStack(scope constructs.Construct, id string, props *jetstores
 // RETENTION_DAYS site global rentention days, delete sessions if > 0
 // PURGE_DATA_SCHEDULED_HOUR_UTC hour of day to run purge_data, default 7 UTC
 // PURGE_DRY_RUN the purge lambda deletes only when exactly "false"; unset or anything else is a dry run
-// JETS_AGENTIC_DETECT_HOUR_UTC (optional) hour of day, 0 to 23 UTC, to run the agentic detection task (anomaly_detect, then shadow_triage); unset builds neither the task nor its schedule
+// DOMAIN_TABLES_RETENTION_DAYS (optional) days a session's rows in the domain tables and process_errors are kept, the session itself kept to RETENTION_DAYS; unset, RETENTION_DAYS; capped to it
+// JETS_AGENTIC_DETECT_HOUR_UTC (optional) hour of day, 0 to 23 UTC, to run the agentic detection task (anomaly_detect, feed_detect, then shadow_triage); unset builds neither the task nor its schedule
 // TASK_MAX_CONCURRENCY (defaults to 1)
 // JETS_DEFAULT_ERROR_REPORTING (optional, defaults to on) false/off/0/no stops giving operators that name no error_channel a default one writing to jetsapi.process_errors; read by the two cpipes starter lambdas only
 // JETS_DEFAULT_ERROR_MAX_COUNT (optional) max_error_count written onto the operators that get a default error channel, bounding what the default costs without turning it off; unset leaves each operator its own (20, or 50 for infer)
@@ -762,9 +767,9 @@ func NewJetstoreOneStack(scope constructs.Construct, id string, props *jetstores
 // INFER_ECR_REPO_ARN (required when BUILD_INFER_SERVICE) ECR repo holding the infer image
 // INFER_IMAGE_TAG (required when BUILD_INFER_SERVICE) tag of the infer image
 // INFER_MEM_LIMIT_MB (optional) memory limit in MB for infer task, default 1024 * 51 = 51 GB (80% of g6e.2xlarge's 64 GiB)
-// INFER_DESIRED_COUNT (optional) desired task count for the infer service. Leave unset so a
-// deploy preserves the current scale; set to 0 on the first deploy of a new stack to avoid
-// starting a GPU instance right away
+// INFER_DESIRED_COUNT (optional) desired task count for the infer service. Leave unset: a
+// deploy then creates a new infer service stopped and leaves an existing one as it is
+// (stack.InferDesiredCount reads the deployed stack to tell which)
 // INFER_EC2_INSTANCE_TYPE (optional) EC2 instance type for infer task, default g6e.2xlarge
 // INFER_ROOT_VOLUME_GB (optional) size of the infer instance root volume in GB, default 50
 // OLLAMA_NUM_PARALLEL, OLLAMA_MAX_LOADED_MODELS, OLLAMA_KEEP_ALIVE, OLLAMA_CONTEXT_LENGTH
@@ -833,6 +838,7 @@ func main() {
 	log.Println("env JETS_ELB_MODE:", os.Getenv("JETS_ELB_MODE"))
 	log.Println("env JETS_ELB_NO_ALL_INCOMING:", os.Getenv("JETS_ELB_NO_ALL_INCOMING"))
 	log.Println("env JETS_GIT_ACCESS:", os.Getenv("JETS_GIT_ACCESS"))
+	log.Println("env GITHUB_TOKEN is set:", os.Getenv("GITHUB_TOKEN") != "")
 	log.Println("**** env JETS_IMAGE_TAG:", os.Getenv("JETS_IMAGE_TAG"))
 	log.Println("env CPIPES_IMAGE_TAG:", os.Getenv("CPIPES_IMAGE_TAG"))
 	log.Println("env DEPLOY_CPIPES_NATIVE:", os.Getenv("DEPLOY_CPIPES_NATIVE"))
@@ -883,6 +889,7 @@ func main() {
 	log.Println("env JETS_PIPELINE_THROTTLING_JSON:", os.Getenv("JETS_PIPELINE_THROTTLING_JSON"))
 	log.Println("env RETENTION_DAYS:", os.Getenv("RETENTION_DAYS"))
 	log.Println("env PURGE_DRY_RUN:", os.Getenv("PURGE_DRY_RUN"))
+	log.Println("env DOMAIN_TABLES_RETENTION_DAYS:", os.Getenv("DOMAIN_TABLES_RETENTION_DAYS"))
 	log.Println("env PURGE_DATA_SCHEDULED_HOUR_UTC:", os.Getenv("PURGE_DATA_SCHEDULED_HOUR_UTC"))
 	log.Println("env JETS_AGENTIC_DETECT_HOUR_UTC:", os.Getenv("JETS_AGENTIC_DETECT_HOUR_UTC"))
 	log.Println("env TASK_MAX_CONCURRENCY:", os.Getenv("TASK_MAX_CONCURRENCY"))

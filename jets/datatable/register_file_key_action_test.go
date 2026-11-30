@@ -20,7 +20,7 @@ package datatable
 // so point it at a scratch database and not at a jetsapi you care about. On the
 // machine that wrote this:
 //
-//	docker run --rm -d --name thf-ae-pg -e POSTGRES_PASSWORD=postgres \
+//	docker run --rm -d --name register-file-key-pg -e POSTGRES_PASSWORD=postgres \
 //	  -e POSTGRES_DB=jetstest -p 5439:5432 postgres:16-alpine
 //	JETS_TEST_DSN='postgres://postgres:postgres@localhost:5439/jetstest' \
 //	  go test ./jets/datatable/ -count=1 -run TestRegisterFileKeys -v
@@ -183,7 +183,7 @@ func TestRegisterFileKeysSchemaEventWithSizeZero(t *testing.T) {
 	}
 }
 
-// Criterion 13. Without the comma-ok assertion this panics with
+// An absent file_size. Without the comma-ok assertion this panics with
 // "interface conversion: interface {} is nil, not int64" — an absent file_size
 // is what every schema event RegisterSchemaEvent builds carries, because
 // SchemaProviderSpec.FileSize serialises as file_size and the copying switch
@@ -221,7 +221,7 @@ func TestRegisterFileKeysSchemaEventWithSizeAbsent(t *testing.T) {
 	}
 }
 
-// Criterion 14. Without the comma-ok assertion this panics with
+// An absent string field. Without the comma-ok assertion this panics with
 // "interface conversion: interface {} is nil, not string" at :206, before the
 // source_config query. Not reachable from this change request — the lambda
 // always sets file_key — and it is the same defect class in the same function.

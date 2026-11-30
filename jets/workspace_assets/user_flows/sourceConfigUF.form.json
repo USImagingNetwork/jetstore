@@ -183,6 +183,17 @@
               { "value": "1", "label": "Yes: each delivery holds the whole feed, so a lookback reads only the latest" }
             ]
           }
+        ],
+        [
+          {
+            "field": "text",
+            "key": "exclude_file_names_json",
+            "label": "Files not to register (json)",
+            "hint": "File names to stage and not register, as a json list of text the name contains, for example [\"_trailer\"]; leave empty to register every file",
+            "maxLines": 3,
+            "maxLength": 4096,
+            "rules": [{ "rule": "json", "message": "Files not to register is not a valid json" }]
+          }
         ]
       ],
       "actions": [
@@ -254,6 +265,34 @@
             "maxLines": 13,
             "maxLength": 102400,
             "rules": [{ "rule": "json", "message": "Schema Provider JSON is not a valid json" }]
+          }
+        ],
+        [{ "field": "spacer" }]
+      ],
+      "actions": [
+        { "action": "ufPrevious", "label": "Previous", "style": "primary" },
+        { "action": "scCancelToList", "label": "Cancel", "style": "primary" },
+        { "action": "ufNext", "label": "Next", "style": "secondary" }
+      ]
+    },
+    "scEditFeedProfileUF": {
+      "rows": [
+        [{ "field": "spacer" }],
+        [
+          {
+            "field": "label",
+            "text": "Paste or enter the Feed Profile as json (leave empty and the feed is not judged by the feed detectors):"
+          }
+        ],
+        [
+          {
+            "field": "text",
+            "key": "feed_profile_json",
+            "label": "Feed Profile (json)",
+            "hint": "When deliveries are due, their size, the claim set and the thresholds; declared_by and declared_at are required",
+            "maxLines": 13,
+            "maxLength": 51200,
+            "rules": [{ "rule": "json", "message": "Feed Profile is not a valid json" }]
           }
         ],
         [{ "field": "spacer" }]
@@ -355,6 +394,16 @@
               { "value": "0", "label": "No: each delivery holds only its own records" },
               { "value": "1", "label": "Yes: each delivery holds the whole feed, so a lookback reads only the latest" }
             ]
+          }
+        ],
+        [
+          {
+            "field": "text",
+            "key": "exclude_file_names_json",
+            "label": "Files not to register (json)",
+            "isReadOnly": true,
+            "maxLines": 3,
+            "maxLength": 4096
           }
         ]
       ],

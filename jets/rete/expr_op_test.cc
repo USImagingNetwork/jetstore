@@ -1654,5 +1654,444 @@ TEST(TextUnits, ANameSuffixAfterANonAsciiLetter) {
   EXPECT_FALSE(suffix_space("A"));                        // index -1: null, not " "
 }
 
+// Signed integer overflow in + - * is null, in a session's rule as with no row: it was
+// undefined behaviour, and INT32_MAX + 1 gave INT32_MIN on x86-64. Through a mixed type
+// too, the right operand converted to the left's. Unsigned integers are null when they
+// leave their range too since 2026-11-27 (UnsignedOverflowIsNull). The neighbours of each
+// limit compute.
+TEST(ArithmeticTypes, SignedOverflowIsNull) {
+  SessionRow sr;
+  AddVisitor add(nullptr, sr.row.get());
+  SubsVisitor sub(nullptr, sr.row.get());
+  MultVisitor mul(nullptr, sr.row.get());
+  auto ap = [](auto & op, RDFTTYPE a, RDFTTYPE b) { return or_threw(op, a, b); };
+  auto null = [](RDFTTYPE r) { return r.which() == rdf::rdf_null_t; };
+  auto const i32max = std::numeric_limits<int32_t>::max();
+  auto const i32min = std::numeric_limits<int32_t>::min();
+  auto const i64max = std::numeric_limits<int64_t>::max();
+  auto const i64min = std::numeric_limits<int64_t>::min();
+  EXPECT_TRUE(null(ap(add, rdf::LInt32(i32max), rdf::LInt32(1))));
+  EXPECT_TRUE(null(ap(add, rdf::LInt32(i32min), rdf::LInt32(-1))));
+  EXPECT_TRUE(null(ap(add, rdf::LInt32(i32max), rdf::LInt64(1))));
+  EXPECT_TRUE(null(ap(add, rdf::LInt32(i32max), rdf::LUInt32(1))));
+  EXPECT_TRUE(null(ap(add, rdf::LInt64(i64max), rdf::LInt64(1))));
+  EXPECT_TRUE(null(ap(add, rdf::LInt64(i64max), rdf::LInt32(1))));
+  EXPECT_TRUE(null(ap(add, rdf::LInt64(i64max), rdf::LUInt64(1))));
+  EXPECT_TRUE(null(ap(sub, rdf::LInt32(i32min), rdf::LInt32(1))));
+  EXPECT_TRUE(null(ap(sub, rdf::LInt32(0), rdf::LInt32(i32min))));
+  EXPECT_TRUE(null(ap(sub, rdf::LInt64(i64min), rdf::LInt32(1))));
+  EXPECT_TRUE(null(ap(sub, rdf::LInt64(0), rdf::LInt64(i64min))));
+  EXPECT_TRUE(null(ap(mul, rdf::LInt32(65536), rdf::LInt32(65536))));
+  EXPECT_TRUE(null(ap(mul, rdf::LInt32(i32min), rdf::LInt32(-1))));
+  EXPECT_TRUE(null(ap(mul, rdf::LInt64(i64min), rdf::LInt64(-1))));
+  EXPECT_TRUE(null(ap(mul, rdf::LInt64(int64_t(1) << 32), rdf::LUInt32(uint32_t(1) << 31))));
+  // the neighbours compute
+  EXPECT_EQ(ap(add, rdf::LInt32(i32max - 1), rdf::LInt32(1)), RDFTTYPE(rdf::LInt32(i32max)));
+  EXPECT_EQ(ap(add, rdf::LInt32(i32max), rdf::LInt32(-1)), RDFTTYPE(rdf::LInt32(i32max - 1)));
+  EXPECT_EQ(ap(sub, rdf::LInt32(i32min + 1), rdf::LInt32(1)), RDFTTYPE(rdf::LInt32(i32min)));
+  EXPECT_EQ(ap(sub, rdf::LInt64(-1), rdf::LInt64(i64min)), RDFTTYPE(rdf::LInt64(i64max)));
+  EXPECT_EQ(ap(mul, rdf::LInt32(46340), rdf::LInt32(46340)), RDFTTYPE(rdf::LInt32(2147395600)));
+  EXPECT_EQ(ap(mul, rdf::LInt32(i32min), rdf::LInt32(1)), RDFTTYPE(rdf::LInt32(i32min)));
+  EXPECT_EQ(ap(mul, rdf::LInt64(-3), rdf::LInt32(7)), RDFTTYPE(rdf::LInt64(-21)));
+  // a right operand out of the left operand's range is null, as it was
+  EXPECT_TRUE(null(ap(add, rdf::LInt32(1), rdf::LInt64(int64_t(1) << 40))));
+  // unsigned integers no longer wrap: see UnsignedOverflowIsNull
+  EXPECT_TRUE(null(ap(sub, rdf::LUInt32(5), rdf::LUInt32(7))));
+  EXPECT_TRUE(null(ap(add, rdf::LUInt64(std::numeric_limits<uint64_t>::max()), rdf::LUInt64(1))));
+}
+
+// Unsigned integer + - * is null when the result leaves the left operand's type, as
+// signed overflow is: uint32 5 - 7 wrapped to 4294967294, and uint64 max + 1 to 0, until
+// 2026-11-27. Through a mixed type too, the right operand converted to the left's. The
+// neighbours of each limit compute.
+TEST(ArithmeticTypes, UnsignedOverflowIsNull) {
+  SessionRow sr;
+  AddVisitor add(nullptr, sr.row.get());
+  SubsVisitor sub(nullptr, sr.row.get());
+  MultVisitor mul(nullptr, sr.row.get());
+  auto ap = [](auto & op, RDFTTYPE a, RDFTTYPE b) { return or_threw(op, a, b); };
+  auto null = [](RDFTTYPE r) { return r.which() == rdf::rdf_null_t; };
+  auto const u32max = std::numeric_limits<uint32_t>::max();
+  auto const u64max = std::numeric_limits<uint64_t>::max();
+  EXPECT_TRUE(null(ap(add, rdf::LUInt32(u32max), rdf::LUInt32(1))));
+  EXPECT_TRUE(null(ap(add, rdf::LUInt32(u32max), rdf::LInt32(1))));
+  EXPECT_TRUE(null(ap(add, rdf::LUInt32(u32max), rdf::LInt64(1))));
+  EXPECT_TRUE(null(ap(add, rdf::LUInt32(u32max), rdf::LUInt64(1))));
+  EXPECT_TRUE(null(ap(add, rdf::LUInt64(u64max), rdf::LUInt64(1))));
+  EXPECT_TRUE(null(ap(add, rdf::LUInt64(u64max), rdf::LInt32(1))));
+  EXPECT_TRUE(null(ap(add, rdf::LUInt64(u64max), rdf::LUInt32(1))));
+  EXPECT_TRUE(null(ap(add, rdf::LUInt64(u64max), rdf::LInt64(1))));
+  EXPECT_TRUE(null(ap(sub, rdf::LUInt32(5), rdf::LUInt32(7))));
+  EXPECT_TRUE(null(ap(sub, rdf::LUInt32(0), rdf::LInt32(1))));
+  EXPECT_TRUE(null(ap(sub, rdf::LUInt32(0), rdf::LInt64(1))));
+  EXPECT_TRUE(null(ap(sub, rdf::LUInt32(0), rdf::LUInt64(1))));
+  EXPECT_TRUE(null(ap(sub, rdf::LUInt64(0), rdf::LUInt64(1))));
+  EXPECT_TRUE(null(ap(sub, rdf::LUInt64(0), rdf::LInt32(1))));
+  EXPECT_TRUE(null(ap(sub, rdf::LUInt64(0), rdf::LUInt32(1))));
+  EXPECT_TRUE(null(ap(sub, rdf::LUInt64(0), rdf::LInt64(1))));
+  EXPECT_TRUE(null(ap(mul, rdf::LUInt32(65536), rdf::LUInt32(65536))));
+  EXPECT_TRUE(null(ap(mul, rdf::LUInt32(65536), rdf::LInt32(65536))));
+  EXPECT_TRUE(null(ap(mul, rdf::LUInt64(uint64_t(1) << 32), rdf::LUInt64(uint64_t(1) << 32))));
+  EXPECT_TRUE(null(ap(mul, rdf::LUInt64(uint64_t(1) << 33), rdf::LUInt32(uint32_t(1) << 31))));
+  // the neighbours compute
+  EXPECT_EQ(ap(add, rdf::LUInt32(u32max - 1), rdf::LUInt32(1)), RDFTTYPE(rdf::LUInt32(u32max)));
+  EXPECT_EQ(ap(add, rdf::LUInt64(u64max - 1), rdf::LInt32(1)), RDFTTYPE(rdf::LUInt64(u64max)));
+  EXPECT_EQ(ap(sub, rdf::LUInt32(7), rdf::LUInt32(7)), RDFTTYPE(rdf::LUInt32(0)));
+  EXPECT_EQ(ap(sub, rdf::LUInt64(1), rdf::LInt64(1)), RDFTTYPE(rdf::LUInt64(0)));
+  EXPECT_EQ(ap(mul, rdf::LUInt32(65535), rdf::LUInt32(65537)), RDFTTYPE(rdf::LUInt32(u32max)));
+  EXPECT_EQ(ap(mul, rdf::LUInt64(uint64_t(1) << 32), rdf::LUInt32(uint32_t(1) << 31)), RDFTTYPE(rdf::LUInt64(uint64_t(1) << 63)));
+  EXPECT_EQ(ap(mul, rdf::LUInt32(0), rdf::LUInt32(u32max)), RDFTTYPE(rdf::LUInt32(0)));
+  // a right operand out of the left operand's range is null, as it was
+  EXPECT_TRUE(null(ap(add, rdf::LUInt32(5), rdf::LInt32(-1))));
+  EXPECT_TRUE(null(ap(sub, rdf::LUInt32(5), rdf::LInt32(-1))));
+}
+
+// abs of the minimum int32 or int64 is null: its absolute value does not fit, and abs()
+// of it was undefined behaviour, which gave the minimum back. The neighbours compute.
+TEST(ArithmeticTypes, AbsOfTheMinimumIntegerIsNull) {
+  SessionRow sr;
+  AbsVisitor abs(nullptr, sr.row.get());
+  auto a = [&](RDFTTYPE v) { return or_threw(abs, v); };
+  auto const i32min = std::numeric_limits<int32_t>::min();
+  auto const i64min = std::numeric_limits<int64_t>::min();
+  EXPECT_EQ(a(rdf::LInt32(i32min)).which(), rdf::rdf_null_t);
+  EXPECT_EQ(a(rdf::LInt64(i64min)).which(), rdf::rdf_null_t);
+  EXPECT_EQ(a(rdf::LInt32(i32min + 1)), RDFTTYPE(rdf::LInt32(std::numeric_limits<int32_t>::max())));
+  EXPECT_EQ(a(rdf::LInt64(i64min + 1)), RDFTTYPE(rdf::LInt64(std::numeric_limits<int64_t>::max())));
+  EXPECT_EQ(a(rdf::LInt64(-5)), RDFTTYPE(rdf::LInt64(5)));
+  EXPECT_EQ(a(rdf::LInt32(0)), RDFTTYPE(rdf::LInt32(0)));
+  EXPECT_EQ(a(rdf::LUInt64(std::numeric_limits<uint64_t>::max())), RDFTTYPE(rdf::LUInt64(std::numeric_limits<uint64_t>::max())));
+  EXPECT_EQ(a(rdf::LDouble(-2.5)), RDFTTYPE(rdf::LDouble(2.5)));
+}
+
+// A date or a datetime plus or minus a number of days is null when the count is not a
+// finite number, and when the date it gives is outside 1400-01-01 to 9999-12-31, the
+// dates the engine holds. A double count is truncated toward zero, as it was; a datetime
+// keeps its time of day. Before: int() of a NaN, an infinity or 1e300 was undefined
+// behaviour; an int64 or uint64 count was cut to an int, and a uint32 above INT32_MAX
+// became negative; minus the minimum int32 or int64 negated it, undefined too; and a date
+// past the range was a date that could not be printed.
+TEST(ArithmeticTypes, DateArithmeticOutOfRangeIsNull) {
+  SessionRow sr;
+  AddVisitor add(nullptr, sr.row.get());
+  SubsVisitor sub(nullptr, sr.row.get());
+  auto ap = [](auto & op, RDFTTYPE a, RDFTTYPE b) { return or_threw(op, a, b); };
+  auto null = [](RDFTTYPE r) { return r.which() == rdf::rdf_null_t; };
+  double const nan = std::numeric_limits<double>::quiet_NaN();
+  double const inf = std::numeric_limits<double>::infinity();
+  RDFTTYPE const d = rdf::LDate(rdf::date(2025, 1, 31));
+  RDFTTYPE const dt = rdf::LDatetime(rdf::parse_datetime("2025-01-31T10:30:00"));
+  std::vector<RDFTTYPE> const bad_counts = {
+    rdf::LDouble(nan), rdf::LDouble(inf), rdf::LDouble(-inf), rdf::LDouble(1e300), rdf::LDouble(-1e300),
+    rdf::LDouble(5e9),
+    rdf::LInt32(std::numeric_limits<int32_t>::min()), rdf::LInt32(std::numeric_limits<int32_t>::max()),
+    rdf::LInt64(std::numeric_limits<int64_t>::min()), rdf::LInt64(std::numeric_limits<int64_t>::max()),
+    rdf::LInt64(int64_t(1) << 32),   // was cut to 0 days
+    rdf::LUInt32(std::numeric_limits<uint32_t>::max()),   // was -1 day
+    rdf::LUInt64(std::numeric_limits<uint64_t>::max()),
+    rdf::LInt32(3000000), rdf::LInt32(-3000000),   // fit an int, leave the range
+  };
+  for(auto const& n: bad_counts) {
+    EXPECT_TRUE(null(ap(add, d, n))) << "date + " << n;
+    EXPECT_TRUE(null(ap(add, n, d))) << n << " + date";
+    EXPECT_TRUE(null(ap(sub, d, n))) << "date - " << n;
+    EXPECT_TRUE(null(ap(add, dt, n))) << "datetime + " << n;
+    EXPECT_TRUE(null(ap(add, n, dt))) << n << " + datetime";
+    EXPECT_TRUE(null(ap(sub, dt, n))) << "datetime - " << n;
+  }
+  // the edges of the range
+  EXPECT_EQ(ap(add, RDFTTYPE(rdf::LDate(rdf::date(9999, 12, 30))), RDFTTYPE(rdf::LInt32(1))), RDFTTYPE(rdf::LDate(rdf::date(9999, 12, 31))));
+  EXPECT_TRUE(null(ap(add, RDFTTYPE(rdf::LDate(rdf::date(9999, 12, 31))), RDFTTYPE(rdf::LInt32(1)))));
+  EXPECT_EQ(ap(sub, RDFTTYPE(rdf::LDate(rdf::date(1400, 1, 2))), RDFTTYPE(rdf::LInt64(1))), RDFTTYPE(rdf::LDate(rdf::date(1400, 1, 1))));
+  EXPECT_TRUE(null(ap(sub, RDFTTYPE(rdf::LDate(rdf::date(1400, 1, 1))), RDFTTYPE(rdf::LInt64(1)))));
+  // counts in range compute as they did; a double truncates toward zero
+  EXPECT_EQ(ap(add, d, RDFTTYPE(rdf::LInt32(1))), RDFTTYPE(rdf::LDate(rdf::date(2025, 2, 1))));
+  EXPECT_EQ(ap(add, RDFTTYPE(rdf::LUInt64(365)), d), RDFTTYPE(rdf::LDate(rdf::date(2026, 1, 31))));
+  EXPECT_EQ(ap(add, d, RDFTTYPE(rdf::LDouble(2.9))), RDFTTYPE(rdf::LDate(rdf::date(2025, 2, 2))));
+  EXPECT_EQ(ap(add, d, RDFTTYPE(rdf::LDouble(-2.9))), RDFTTYPE(rdf::LDate(rdf::date(2025, 1, 29))));
+  EXPECT_EQ(ap(sub, d, RDFTTYPE(rdf::LUInt32(31))), RDFTTYPE(rdf::LDate(rdf::date(2024, 12, 31))));
+  EXPECT_EQ(ap(sub, d, RDFTTYPE(rdf::LInt32(-1))), RDFTTYPE(rdf::LDate(rdf::date(2025, 2, 1))));
+  EXPECT_EQ(ap(add, dt, RDFTTYPE(rdf::LInt64(1))), RDFTTYPE(rdf::LDatetime(rdf::parse_datetime("2025-02-01T10:30:00"))));
+  EXPECT_EQ(ap(add, dt, RDFTTYPE(rdf::LDouble(-1.5))), RDFTTYPE(rdf::LDatetime(rdf::parse_datetime("2025-01-30T10:30:00"))));
+  // a date or a datetime minus a double moves it back since 2026-11-27 (DateMinusADouble)
+  EXPECT_EQ(ap(sub, dt, RDFTTYPE(rdf::LDouble(1.5))), RDFTTYPE(rdf::LDatetime(rdf::parse_datetime("2025-01-30T10:30:00"))));
+  // a number minus a datetime is null since 2026-11-28, as a number minus a date was
+  // (ANumberMinusADateIsNull); it moved the datetime back until then
+  EXPECT_TRUE(null(ap(sub, RDFTTYPE(rdf::LInt32(1)), dt)));
+  // and date minus date is a day count, as it was
+  EXPECT_EQ(ap(sub, d, RDFTTYPE(rdf::LDate(rdf::date(2025, 1, 1)))), RDFTTYPE(rdf::LInt32(30)));
+}
+
+// age_as_of, age_in_months_as_of and to_text of operands they do not take are null, in a
+// session's rule as with no row, as the arithmetic operators' type mismatches are: each
+// threw in a session's rule, which failed the session. For age_in_months_as_of that
+// includes text that does not read as a date, which threw with no row too.
+TEST(ArithmeticTypes, AgeAndToTextOfWhatTheyDoNotTakeIsNull) {
+  SessionRow sr;
+  AgeAsOfVisitor age(nullptr, sr.row.get());
+  AgeInMonthsAsOfVisitor age_months(nullptr, sr.row.get());
+  ToTextVisitor to_text(nullptr, sr.row.get());
+  auto null = [](RDFTTYPE r) { return r.which() == rdf::rdf_null_t; };
+  RDFTTYPE const d = rdf::LDate(rdf::date(2000, 7, 27));
+  RDFTTYPE const asof = rdf::LDate(rdf::date(2020, 8, 27));
+  std::vector<RDFTTYPE> const others = {
+    rdf::LString("x"), rdf::LString(""), rdf::NamedResource("r"), rdf::BlankNode(3), rdf::Null(),
+    rdf::LInt32(5), rdf::LDouble(2.5), rdf::LDatetime(rdf::parse_datetime("2020-08-27T10:00:00")),
+  };
+  for(auto const& x: others) {
+    EXPECT_TRUE(null(or_threw(age, x, asof))) << x << " age_as_of date";
+    EXPECT_TRUE(null(or_threw(age, d, x))) << "date age_as_of " << x;
+    EXPECT_TRUE(null(or_threw(age_months, d, x))) << "date age_in_months_as_of " << x;
+    EXPECT_TRUE(null(or_threw(age_months, x, asof))) << x << " age_in_months_as_of date";
+  }
+  // and the values they take compute as they did, text that reads as a date included
+  EXPECT_EQ(or_threw(age, d, asof), RDFTTYPE(rdf::LInt32(20)));
+  EXPECT_EQ(or_threw(age_months, d, asof), RDFTTYPE(rdf::LInt32(20*12 + 1)));
+  EXPECT_EQ(or_threw(age_months, RDFTTYPE(rdf::LString("2000-07-27")), asof), RDFTTYPE(rdf::LInt32(20*12 + 1)));
+
+  // to_text of a blank node is null; of everything else, as it was
+  EXPECT_TRUE(null(or_threw(to_text, RDFTTYPE(rdf::BlankNode(3)))));
+  EXPECT_EQ(or_threw(to_text, RDFTTYPE(rdf::Null())), RDFTTYPE(rdf::LString("null")));
+  EXPECT_EQ(or_threw(to_text, RDFTTYPE(rdf::NamedResource("r"))), RDFTTYPE(rdf::LString("r")));
+  EXPECT_EQ(or_threw(to_text, RDFTTYPE(rdf::LInt64(-7))), RDFTTYPE(rdf::LString("-7")));
+}
+
+// A date or a datetime minus a double moves it back by the double truncated toward zero,
+// exactly as plus a negative double moves it, and with the same result type: a date stays
+// a date, a datetime keeps its time of day. Until 2026-11-27 it was null, while minus an
+// integer and plus a double computed. A count that is not finite or leaves the dates the
+// engine holds is null, as for plus (DateArithmeticOutOfRangeIsNull).
+TEST(ArithmeticTypes, DateMinusADouble) {
+  SessionRow sr;
+  AddVisitor add(nullptr, sr.row.get());
+  SubsVisitor sub(nullptr, sr.row.get());
+  auto ap = [](auto & op, RDFTTYPE a, RDFTTYPE b) { return or_threw(op, a, b); };
+  auto null = [](RDFTTYPE r) { return r.which() == rdf::rdf_null_t; };
+  RDFTTYPE const d = rdf::LDate(rdf::date(2025, 3, 1));
+  RDFTTYPE const dt = rdf::LDatetime(rdf::parse_datetime("2025-03-01T10:30:00"));
+  for(double x: {0.0, 0.5, 1.0, 2.9, -2.9, 365.0, 1e5}) {
+    EXPECT_EQ(ap(sub, d, RDFTTYPE(rdf::LDouble(x))), ap(add, d, RDFTTYPE(rdf::LDouble(-x)))) << "date - " << x;
+    EXPECT_EQ(ap(sub, dt, RDFTTYPE(rdf::LDouble(x))), ap(add, dt, RDFTTYPE(rdf::LDouble(-x)))) << "datetime - " << x;
+  }
+  EXPECT_EQ(ap(sub, d, RDFTTYPE(rdf::LDouble(1.0))), RDFTTYPE(rdf::LDate(rdf::date(2025, 2, 28))));
+  EXPECT_EQ(ap(sub, d, RDFTTYPE(rdf::LDouble(2.9))), RDFTTYPE(rdf::LDate(rdf::date(2025, 2, 27))));
+  EXPECT_EQ(ap(sub, d, RDFTTYPE(rdf::LDouble(0.5))), d);
+  EXPECT_EQ(ap(sub, d, RDFTTYPE(rdf::LDouble(-2.9))), RDFTTYPE(rdf::LDate(rdf::date(2025, 3, 3))));
+  EXPECT_EQ(ap(sub, d, RDFTTYPE(rdf::LDouble(1.0))), ap(sub, d, RDFTTYPE(rdf::LInt32(1))));
+  EXPECT_EQ(ap(sub, dt, RDFTTYPE(rdf::LDouble(2.9))), RDFTTYPE(rdf::LDatetime(rdf::parse_datetime("2025-02-27T10:30:00"))));
+  EXPECT_EQ(ap(sub, dt, RDFTTYPE(rdf::LDouble(2.0))), ap(sub, dt, RDFTTYPE(rdf::LInt64(2))));
+  // the limits of plus
+  double const nan = std::numeric_limits<double>::quiet_NaN();
+  EXPECT_TRUE(null(ap(sub, d, RDFTTYPE(rdf::LDouble(nan)))));
+  EXPECT_TRUE(null(ap(sub, dt, RDFTTYPE(rdf::LDouble(std::numeric_limits<double>::infinity())))));
+  EXPECT_TRUE(null(ap(sub, d, RDFTTYPE(rdf::LDouble(1e300)))));
+  EXPECT_TRUE(null(ap(sub, RDFTTYPE(rdf::LDate(rdf::date(1400, 1, 1))), RDFTTYPE(rdf::LDouble(1.0)))));
+  EXPECT_EQ(ap(sub, RDFTTYPE(rdf::LDate(rdf::date(1400, 1, 2))), RDFTTYPE(rdf::LDouble(1.0))), RDFTTYPE(rdf::LDate(rdf::date(1400, 1, 1))));
+  // a double minus a date is still not an operation
+  EXPECT_TRUE(null(ap(sub, RDFTTYPE(rdf::LDouble(1.0)), d)));
+}
+
+// to_timestamp, month_period_of, week_period_of and day_period_of give the periods the
+// platform computes for a session's source period, CalculatePeriod in
+// jets/datatable/source_period.go: the expected values below are its output for each
+// date (2026-11-27). day_period_of divided by 84400 until 2026-11-27, so it agreed only
+// near 1970: 2026-11-27 was 21277, 2024-02-29 was 20251.
+TEST(DatePeriods, TheyMatchThePlatformsPeriods) {
+  ToTimestampVisitor ts(nullptr, nullptr);
+  MonthPeriodVisitor month(nullptr, nullptr);
+  WeekPeriodVisitor week(nullptr, nullptr);
+  DayPeriodVisitor day(nullptr, nullptr);
+  struct Row { int y, m, d; int64_t timestamp; int32_t month, week, day; };
+  std::vector<Row> const rows = {
+    {1970,  1,  1,           0,    1,     1,      1},
+    {1970,  1,  2,       86400,    1,     1,      2},
+    {1970,  1,  8,      604800,    1,     2,      8},
+    {1969, 12, 31,      -86400,    0,     1,      0},
+    {1900,  3,  1, -2203891200, -837, -3643, -25507},
+    {2024,  2, 29,  1709164800,  650,  2827,  19783},
+    {2026, 11, 27,  1795737600,  683,  2970,  20785},
+  };
+  for(auto const& r: rows) {
+    RDFTTYPE const date = rdf::LDate(rdf::date(r.y, r.m, r.d));
+    EXPECT_EQ(boost::apply_visitor(ts, date), RDFTTYPE(rdf::LInt64(r.timestamp))) << date;
+    EXPECT_EQ(boost::apply_visitor(month, date), RDFTTYPE(rdf::LInt32(r.month))) << date;
+    EXPECT_EQ(boost::apply_visitor(week, date), RDFTTYPE(rdf::LInt32(r.week))) << date;
+    EXPECT_EQ(boost::apply_visitor(day, date), RDFTTYPE(rdf::LInt32(r.day))) << date;
+  }
+  // and consecutive days are consecutive day periods, which 84400 broke every 42 days
+  for(int n = 0; n < 400; ++n) {
+    RDFTTYPE const a = rdf::LDate(rdf::add_days(rdf::date(2026, 1, 1), n));
+    RDFTTYPE const b = rdf::LDate(rdf::add_days(rdf::date(2026, 1, 1), n + 1));
+    auto const pa = boost::get<rdf::LInt32>(boost::apply_visitor(day, a)).data;
+    auto const pb = boost::get<rdf::LInt32>(boost::apply_visitor(day, b)).data;
+    EXPECT_EQ(pb, pa + 1) << b;
+  }
+}
+
+// A date that is not a date (not-a-date, or an infinity) gives null in age_as_of,
+// age_in_months_as_of, to_timestamp and the three period operators, either operand, in a
+// session's rule as with no row (2026-11-27), as date arithmetic on one does. Until then
+// age_as_of, age_in_months_as_of and month_period_of threw std::out_of_range from boost,
+// failing the session, and the others gave a meaningless number (to_timestamp
+// 9223372036854). Anything but a date in to_timestamp and the period operators is null
+// too since 2026-11-28; it threw in a session's rule until then.
+TEST(DatePeriods, NotADateIsNull) {
+  SessionRow sr;
+  AgeAsOfVisitor age(nullptr, sr.row.get());
+  AgeInMonthsAsOfVisitor age_months(nullptr, sr.row.get());
+  ToTimestampVisitor ts(nullptr, sr.row.get());
+  MonthPeriodVisitor month(nullptr, sr.row.get());
+  WeekPeriodVisitor week(nullptr, sr.row.get());
+  DayPeriodVisitor day(nullptr, sr.row.get());
+  auto null = [](RDFTTYPE r) { return r.which() == rdf::rdf_null_t; };
+  RDFTTYPE const d = rdf::LDate(rdf::date(2000, 7, 27));
+  std::vector<RDFTTYPE> const specials = {
+    rdf::LDate(rdf::date(boost::date_time::not_a_date_time)),
+    rdf::LDate(rdf::date(boost::date_time::pos_infin)),
+    rdf::LDate(rdf::date(boost::date_time::neg_infin)),
+    rdf::LDate(rdf::parse_date("not a date")),
+  };
+  for(auto const& x: specials) {
+    EXPECT_TRUE(null(or_threw(age, x, d))) << x << " age_as_of date";
+    EXPECT_TRUE(null(or_threw(age, d, x))) << "date age_as_of " << x;
+    EXPECT_TRUE(null(or_threw(age_months, x, d))) << x << " age_in_months_as_of date";
+    EXPECT_TRUE(null(or_threw(age_months, d, x))) << "date age_in_months_as_of " << x;
+    EXPECT_TRUE(null(or_threw(age_months, RDFTTYPE(rdf::LString("2000-07-27")), x))) << "text age_in_months_as_of " << x;
+    EXPECT_TRUE(null(or_threw(ts, x))) << "to_timestamp " << x;
+    EXPECT_TRUE(null(or_threw(month, x))) << "month_period_of " << x;
+    EXPECT_TRUE(null(or_threw(week, x))) << "week_period_of " << x;
+    EXPECT_TRUE(null(or_threw(day, x))) << "day_period_of " << x;
+  }
+  // a date computes as it did
+  EXPECT_EQ(or_threw(age, d, RDFTTYPE(rdf::LDate(rdf::date(2020, 8, 27)))), RDFTTYPE(rdf::LInt32(20)));
+  EXPECT_EQ(or_threw(month, d), RDFTTYPE(rdf::LInt32((2000-1970)*12 + 7)));
+
+  // anything but a date is null since 2026-11-28, in a session's rule as with no row; it
+  // threw in a session's rule until then, naming its operator. A datetime is not taken,
+  // as age_as_of does not take one: cast_to turns it into its date (CastToADate).
+  std::vector<RDFTTYPE> const others = {
+    rdf::LString("2000-07-27"), rdf::LDatetime(rdf::parse_datetime("2000-07-27T10:00:00")),
+    rdf::LInt32(5), rdf::LInt64(5), rdf::LDouble(2.5), rdf::NamedResource("r"), rdf::BlankNode(3), rdf::Null(),
+  };
+  ToTimestampVisitor ts_no_row(nullptr, nullptr);
+  DayPeriodVisitor day_no_row(nullptr, nullptr);
+  for(auto const& v: others) {
+    EXPECT_TRUE(null(or_threw(ts, v))) << "to_timestamp " << v;
+    EXPECT_TRUE(null(or_threw(month, v))) << "month_period_of " << v;
+    EXPECT_TRUE(null(or_threw(week, v))) << "week_period_of " << v;
+    EXPECT_TRUE(null(or_threw(day, v))) << "day_period_of " << v;
+    EXPECT_TRUE(null(or_threw(ts_no_row, v))) << "to_timestamp, no row, " << v;
+    EXPECT_TRUE(null(or_threw(day_no_row, v))) << "day_period_of, no row, " << v;
+  }
+}
+
+// A number minus a date or a datetime is not an operation and is null, in a session's
+// rule as with no row (2026-11-28). An integer minus a datetime moved the datetime back
+// until then (1 - dt was dt - 1); an integer minus a date and a double minus either were
+// already null. A date or a datetime minus a number, and a date minus a date, compute as
+// they did.
+TEST(ArithmeticTypes, ANumberMinusADateIsNull) {
+  SessionRow sr;
+  SubsVisitor sub(nullptr, sr.row.get());
+  SubsVisitor sub_no_row(nullptr, nullptr);
+  auto null = [](RDFTTYPE r) { return r.which() == rdf::rdf_null_t; };
+  RDFTTYPE const d = rdf::LDate(rdf::date(2025, 3, 1));
+  RDFTTYPE const dt = rdf::LDatetime(rdf::parse_datetime("2025-03-01T10:30:00"));
+  std::vector<RDFTTYPE> const numbers = {
+    rdf::LInt32(1), rdf::LUInt32(1), rdf::LInt64(1), rdf::LUInt64(1), rdf::LDouble(1.0),
+  };
+  for(auto const& n: numbers) {
+    EXPECT_TRUE(null(or_threw(sub, n, d))) << n << " - date";
+    EXPECT_TRUE(null(or_threw(sub, n, dt))) << n << " - datetime";
+    EXPECT_TRUE(null(or_threw(sub_no_row, n, dt))) << n << " - datetime, no row";
+    EXPECT_NE(or_threw(sub, d, n).which(), rdf::rdf_null_t) << "date - " << n;
+    EXPECT_NE(or_threw(sub, dt, n).which(), rdf::rdf_null_t) << "datetime - " << n;
+  }
+  EXPECT_EQ(or_threw(sub, d, RDFTTYPE(rdf::LInt32(1))), RDFTTYPE(rdf::LDate(rdf::date(2025, 2, 28))));
+  EXPECT_EQ(or_threw(sub, dt, RDFTTYPE(rdf::LInt64(1))), RDFTTYPE(rdf::LDatetime(rdf::parse_datetime("2025-02-28T10:30:00"))));
+  EXPECT_EQ(or_threw(sub, d, RDFTTYPE(rdf::LDate(rdf::date(2025, 2, 1)))), RDFTTYPE(rdf::LInt32(28)));
+}
+
+// to_type_of and cast_to (ToTypeOfVisitor), enabled 2026-11-28: the left operand converted
+// to the type the right one names, a type name as text or its number. A datetime becomes
+// its date, text a date as a date literal is read, and what does not convert is null, in
+// a session's rule as with no row. The form with a data property, whose type the
+// workspace declares, is in lookup_sql_helper_test.cc (it reads workspace.db).
+TEST(CastToADate, ToTypeOfVisitor) {
+  SessionRow sr;
+  ToTypeOfVisitor cast(nullptr, sr.row.get());
+  ToTypeOfVisitor cast_no_row(nullptr, nullptr);
+  auto null = [](RDFTTYPE r) { return r.which() == rdf::rdf_null_t; };
+  RDFTTYPE const date_name = rdf::LString("date");
+  RDFTTYPE const date_number = rdf::LInt32(rdf::rdf_literal_date_t);
+  RDFTTYPE const dt = rdf::LDatetime(rdf::parse_datetime("2025-03-07T23:30:00"));
+  RDFTTYPE const d = rdf::LDate(rdf::date(2025, 3, 7));
+  for(auto const& type: {date_name, date_number}) {
+    // datetime -> date, its date part
+    EXPECT_EQ(or_threw(cast, dt, type), d) << "datetime cast_to " << type;
+    // text -> date, as parse_date reads it
+    EXPECT_EQ(or_threw(cast, RDFTTYPE(rdf::LString("2025-03-07")), type), d);
+    EXPECT_EQ(or_threw(cast, RDFTTYPE(rdf::LString("03/07/2025")), type), d);
+    EXPECT_EQ(or_threw(cast, RDFTTYPE(rdf::LString("07-MAR-2025")), type), d);
+    EXPECT_EQ(or_threw(cast, RDFTTYPE(rdf::LString("2025-03-07 23:30:00")), type), d);
+    // a date is itself
+    EXPECT_EQ(or_threw(cast, d, type), d);
+    // what does not read as a date is null
+    for(char const* text: {"not a date", "", "2025-02-30", "03/07/25", "2025030"}) {
+      EXPECT_TRUE(null(or_threw(cast, RDFTTYPE(rdf::LString(text)), type))) << "\"" << text << "\" cast_to " << type;
+      EXPECT_TRUE(null(or_threw(cast_no_row, RDFTTYPE(rdf::LString(text)), type))) << "\"" << text << "\", no row";
+    }
+    // and what has no date
+    for(auto const& x: {RDFTTYPE(rdf::LInt32(5)), RDFTTYPE(rdf::LDouble(2.5)), RDFTTYPE(rdf::NamedResource("r")),
+                        RDFTTYPE(rdf::BlankNode(3)), RDFTTYPE(rdf::LDatetime(rdf::datetime()))}) {
+      EXPECT_TRUE(null(or_threw(cast, x, type))) << x << " cast_to " << type;
+    }
+  }
+  // the other conversions CastVisitor has
+  EXPECT_EQ(or_threw(cast, d, RDFTTYPE(rdf::LString("datetime"))), RDFTTYPE(rdf::LDatetime(rdf::parse_datetime("2025-03-07T00:00:00"))));
+  EXPECT_EQ(or_threw(cast, RDFTTYPE(rdf::LString("2025-03-07 23:30:00")), RDFTTYPE(rdf::LString("datetime"))), dt);
+  EXPECT_EQ(or_threw(cast, d, RDFTTYPE(rdf::LString("text"))), RDFTTYPE(rdf::LString("2025-03-07")));
+  EXPECT_EQ(or_threw(cast, RDFTTYPE(rdf::LString(" 42 ")), RDFTTYPE(rdf::LString("int"))), RDFTTYPE(rdf::LInt32(42)));
+  EXPECT_EQ(or_threw(cast, RDFTTYPE(rdf::LInt32(7)), RDFTTYPE(rdf::LString("double"))), RDFTTYPE(rdf::LDouble(7.0)));
+  // a number that does not fit, text that is not a number and a type that is no type are null
+  EXPECT_TRUE(null(or_threw(cast, RDFTTYPE(rdf::LString("4x")), RDFTTYPE(rdf::LString("int")))));
+  EXPECT_TRUE(null(or_threw(cast, RDFTTYPE(rdf::LInt64(int64_t(1) << 40)), RDFTTYPE(rdf::LString("int")))));
+  EXPECT_TRUE(null(or_threw(cast, RDFTTYPE(rdf::LInt32(-1)), RDFTTYPE(rdf::LString("uint")))));
+  EXPECT_TRUE(null(or_threw(cast, dt, RDFTTYPE(rdf::LString("no such type")))));
+  EXPECT_TRUE(null(or_threw(cast, dt, RDFTTYPE(rdf::LInt32(99)))));
+  EXPECT_TRUE(null(or_threw(cast, dt, RDFTTYPE(rdf::LInt64((int64_t(1) << 32) + rdf::rdf_literal_date_t)))));
+  // a data property needs the workspace's metadata, which a visitor with no session has not
+  EXPECT_TRUE(null(or_threw(cast_no_row, dt, RDFTTYPE(rdf::NamedResource("ex:some_date")))));
+}
+
+// Text cast_to an unsigned type: a negative number is out of range, so null, as a
+// negative int is. uint read the text as int32_t until 2026-11-28, so "-1" was a uint
+// holding -1 (4294967295) and a uint above 2147483647 was null; ulong read "-1" as
+// 18446744073709551615, which boost::lexical_cast to an unsigned type gives.
+TEST(CastToAnUnsigned, ToTypeOfVisitor) {
+  SessionRow sr;
+  ToTypeOfVisitor cast(nullptr, sr.row.get());
+  auto null = [](RDFTTYPE r) { return r.which() == rdf::rdf_null_t; };
+  RDFTTYPE const uint_t = rdf::LString("uint");
+  RDFTTYPE const ulong_t = rdf::LString("ulong");
+  auto text = [](char const* t) { return RDFTTYPE(rdf::LString(t)); };
+  EXPECT_EQ(or_threw(cast, text("42"), uint_t), RDFTTYPE(rdf::LUInt32(42)));
+  EXPECT_EQ(or_threw(cast, text(" 42 "), uint_t), RDFTTYPE(rdf::LUInt32(42)));
+  EXPECT_EQ(or_threw(cast, text("4294967295"), uint_t), RDFTTYPE(rdf::LUInt32(4294967295u)));
+  EXPECT_EQ(or_threw(cast, text("-0"), uint_t), RDFTTYPE(rdf::LUInt32(0)));
+  EXPECT_EQ(or_threw(cast, text("18446744073709551615"), ulong_t), RDFTTYPE(rdf::LUInt64(18446744073709551615ull)));
+  EXPECT_EQ(or_threw(cast, text("-0"), ulong_t), RDFTTYPE(rdf::LUInt64(0)));
+  for(char const* t: {"-1", " -1", "-4294967295", "4294967296", "-99999999999999999999", "1.5", "x"}) {
+    EXPECT_TRUE(null(or_threw(cast, text(t), uint_t))) << "\"" << t << "\" cast_to uint";
+  }
+  for(char const* t: {"-1", "-9223372036854775808", "18446744073709551616", "x"}) {
+    EXPECT_TRUE(null(or_threw(cast, text(t), ulong_t))) << "\"" << t << "\" cast_to ulong";
+  }
+  // and a negative number, as before
+  EXPECT_TRUE(null(or_threw(cast, RDFTTYPE(rdf::LInt64(-1)), uint_t)));
+  EXPECT_TRUE(null(or_threw(cast, RDFTTYPE(rdf::LInt32(-1)), ulong_t)));
+}
+
+
 }   // namespace
 }   // namespace jets::rdf

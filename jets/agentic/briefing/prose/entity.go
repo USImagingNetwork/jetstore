@@ -13,12 +13,12 @@ import (
 // **The selector language is reused rather than re-implemented**, and the reason
 // is one rule that is easy to get wrong twice. `addToEntityObj` promotes a
 // property to a slice only when a second value arrives
-// (`addToEntityObj`, `jets/compute_pipes/jetrules_extract_entity.go:112`), so a
+// (`addToEntityObj`, `jets/compute_pipes/jetrules_extract_entity.go`), so a
 // multi-valued property holding one value is a bare scalar and not a
 // one-element list - a member with one medical event and a member with two do
 // not have the same shape of map. `Selector.Resolve` already treats a `[]`
 // segment over a scalar as that scalar (`Resolve`,
-// `jets/agentic/briefing/selector.go:104`) and says in its own comment why: a
+// `jets/agentic/briefing/selector.go`) and says in its own comment why: a
 // traversal that insisted on an array would be wrong about exactly the patient a
 // guardrail is least entitled to be wrong about. A second traversal here would
 // be a second place to hold that rule.
@@ -153,14 +153,14 @@ func prefixedKey(entity map[string]any) string {
 //
 // **They stay as local names rather than being inlined at the call sites**, and
 // that is a smaller change on purpose: `prose.go` and `filters.go` are the
-// renderer criterion 82 compares against, and a diff that touched thirty lines
+// renderer the template engine's equivalence test compares against, and a diff that touched thirty lines
 // of them to save three here would put the control arm's text in the way of
 // reading what actually changed.
 //
 // **What is not delegated is `filters.go`'s ten functions**, which are copied
 // into the engine and stay copied, and the argument for it is
 // the opposite of this one: a filter is named by the template document, so two
-// implementations that disagree are a difference criterion 82 is meant to see.
+// implementations that disagree are a difference the equivalence test is meant to see.
 // A value reader is named by neither document.
 func scalar(v any) string { return briefing.ValueText(v) }
 

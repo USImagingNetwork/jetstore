@@ -10,7 +10,7 @@ level; a string cannot carry that declaration.** If an implementation ends up in
 the level, it has reintroduced the failure the experiment demonstrated - which is why
 `repeat_over` is a field here and not a convention.
 
-**Holes are declared beside the body, not embedded in it.** The plan's sketch shows a
+**Holes are declared beside the body, not embedded in it.** A first sketch shows a
 `Hole(...)` sitting where a node would be, and that is the right mental model; the file
 format separates them so that the body stays readable as the `.pc.json` it will become,
 and so that a hole's authored metadata - its prompt above all - is not buried inside a
@@ -54,7 +54,7 @@ class Hole(BaseModel):
     repeat_over: str | None = Field(
         default=None,
         description="Names the collection this hole iterates, or null when it fills exactly once. "
-        "**Declared, never inferred** - the metric marker of §5.3.9 occurs at two nesting levels "
+        "**Declared, never inferred** - a metric marker can occur at two nesting levels "
         "and no rule over the body can say which one repeats.",
     )
     prompt: str = Field(
@@ -95,6 +95,14 @@ class Template(BaseModel):
         description="Top-level bindings a projected flow offers with a label, help and default.",
     )
     body: dict = Field(description="A ComputePipesConfig shape carrying `{\"$hole\": \"<name>\"}` markers.")
+    retired: str | None = Field(
+        default=None,
+        description="Set when the template's projection is no longer a shipped asset: the "
+        "date and the reason, as its `RetiredAssets` entries in jets/workspace_assets give "
+        "them. `templates --project` does not project a retired template, so a regeneration "
+        "into the asset directory cannot bring its documents back. The template itself "
+        "stays: it is still checked, expanded and projected by the tests.",
+    )
 
     def item_reads(self) -> set[str]:
         """The fields of the top-level `$item` the body reads outside every hole.
@@ -177,7 +185,9 @@ def _bundle_members(matrix: Path | None) -> dict[str, list[str]]:
             base = kind.get(bundle, "")
             if not base:
                 continue
-            camel = "".join(p[:1].upper() + p[1:] for p in token.split("_"))
+            # A virtual token drops its `~`, the matrix's naming rule: `~site` is
+            # `TransformationSpecSite`.
+            camel = "".join(p[:1].upper() + p[1:] for p in token.lstrip("~").split("_"))
             out.setdefault(bundle, []).append(f"{base}{camel}")
     return out
 
@@ -277,7 +287,7 @@ def check(
             notes.append(
                 f"hole {hole.name!r} fills {hole.schema_ref}, whose prompt is ~{tokens} tokens "
                 f"against a {budget} budget - it can be recovered into but **not authored** "
-                f"(criterion 22 is unreachable for this hole; name a bundle instead)"
+                f"(a model cannot author this hole; name a bundle instead)"
             )
         elif verdict == "unclear":
             # **Reported rather than rounded.** The estimate carries a few per cent of

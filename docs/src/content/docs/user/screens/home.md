@@ -26,18 +26,33 @@ Every run of a pipeline, the latest first: one row per run, with its status, its
 session. What each status means is in
 [Pipelines and sessions](/docs/user/concepts/pipelines-and-sessions/#what-a-runs-status-means).
 
-![The Pipelines Status tab: nine runs of the CI client's pipelines, three completed Map runs and six runs of Patient_Profile_Template, pending, submitted, interrupted, failed, errors and completed, with the tab's buttons above them.](../../../../assets/screenshots/user/screens/home/pipelines-status.png)
+**A job's failure is listed here too**, as a `failed` row. A job is work JetStore runs that is not a
+pipeline: the purge, which deletes sessions past their retention (process name `purge_data`), and the
+registration of the files that arrive (`register_keys`), as well as an installation's own Lambdas,
+under names of their own. The row's failure details say what went wrong: for `register_keys`, the
+error that stopped the file's registration, with the file in *Main Input File Key*; for `purge_data`,
+the error that stopped the run, or the sessions it could not delete and why. Each failure has a
+session of its own, of source type `job` on the *Session Registry* tab. A file that fails to register
+is listed once, however many times it is retried; a purge that goes wrong is listed once per run. A
+`purge_data` row has no client, so filtering on a client hides it.
+
+![The Pipelines Status tab: nine runs of the CI client's pipelines, three completed Map runs and six runs of Patient_Profile_Template, pending, submitted, two failed and two completed, with the tab's buttons above them; the runs that ended show an input count, and two Map runs a dropped count, 13 and 0; the span columns are further right.](../../../../assets/screenshots/user/screens/home/pipelines-status.png)
 
 | Column | What it holds |
 |---|---|
 | Client | the client the run is for |
 | Process Name | the process run, such as `Patient_Profile_Template` |
 | Year, Month, Day | the source period of the run's main input: the date its data is for, not the date the run took place |
-| Status | `pending`, `submitted`, `completed`, `errors`, `failed`, `interrupted`, and the others the concept page lists |
+| Status | `pending`, `submitted`, `completed`, `failed`, and the others the concept page lists |
 | Main Input File Key | the file key of the run's main input, shortened to its file name; click to copy it whole |
 | Session ID | the run's own session: every row it writes carries it |
 | Input Session | the session of the main input the run read |
 | Request ID | the request the input was registered under, when it came with one |
+| Input Count | the records read from the run's main input, counted at its first step (`reducing00`), before the mapping step's retain window drops any; filled in when the run ends |
+| Dropped Count | the records the pipeline's mapping step dropped because they fell outside its `retain_window`, a window of days around the file's date, or had no date in the window's column (see [the operators](/docs/developer/compute-pipes/operators/)); filled in when the run ends, 0 when the window dropped nothing, and empty when the pipeline has no window |
+| Input Span | the days from the earliest to the latest date in one column of the mapped records, the column the pipeline's mapping step names in `calculate_span_of` (see [the operators](/docs/developer/compute-pipes/operators/)); filled in when the run ends, and empty when the pipeline names no such column or no record had a date in it |
+| Core Span | the days covered by the middle 98% of those dates, from the 1st percentile to the 99th: a feed that sends a few records far older than the rest has a long Input Span and a short Core Span. Like Input Span it is measured on the records as delivered, before the retain window drops any, so together they show how much more history a feed sent than the run kept; filled in when the run ends, and empty when Input Span is |
+| Skipped Steps | the steps the run passed over, in order, separated by ` \| `: each one's step index, name and step id, and why, `empty stage` when its input had no data, or `when false` when its `when` condition was not met. For example `3 Map and Sort Claims (claims.sharded): empty stage`. Empty when the run skipped no step |
 | User | who started the run |
 | Duration | from the run's start to its last update; for a run still going, so far |
 | Loaded At | when the run's row was last updated; the tab sorts on it |
@@ -49,21 +64,24 @@ The tab has three rows of buttons. The first row acts on the whole table and nee
 | **Start Pipeline** | Opens the [Start Pipeline](/docs/user/screens/flows/start-pipeline/) flow, to start a pipeline by hand. | `run_pipelines` |
 | **Refresh** | Reads the table again. | |
 | **Set Filters** | Opens the [Pipeline Execution Status Filters](/docs/user/screens/flows/pipeline-execution-status-filters/) flow, to show only some runs. | |
-| **Set Session Id** | Asks for one or more session ids, separated by commas, and shows only the runs with those sessions. The *Data Registry* tab then shows the inputs those runs read. | |
+| **Set Session Id** | Asks for one or more session ids, separated by commas, and shows only the runs whose own session, or whose input's session, is one of them. A file's session finds the runs that read the file; a run's session finds the run. The *Data Registry* tab then shows the inputs those runs read. | |
 | **Set Request Id** | The same, by request id. | |
 | **Clear Filters** | Removes the filters the three buttons above set, here and on the *Data Registry* and *Archived Pipelines* tabs. Disabled when there are none. | |
 | **Put Schema Event** | Opens a dialog to paste a schema event, as JSON. *Save* stores it in the installation's schema triggers folder, which registers the file it describes, as if the file had just arrived. | `run_pipelines` |
 | **Check Pending** | Starts the runs waiting as `pending` that the installation's limit now has room for, such as runs inserted by SQL. | `run_pipelines` |
 
-The second and third rows act on the selected run:
+The second and third rows act on the selected run. The four *View* buttons other than *View Incident*
+open over Home rather than leaving it: close the pop-up with *Close* or Escape and the run is still
+selected, on the same page of the table and in the same order.
 
 | Button | What it does | Capability |
 |---|---|---|
-| **View Execution Details** | Opens [Pipeline Execution Details](/docs/user/screens/pipeline-execution-details/) for the run: each step and shard. | |
-| **View Process Errors** | Opens [Process Errors](/docs/user/screens/process-errors/) for the run: the errors its rules raised. | |
+| **View Execution Details** | Opens [Pipeline Execution Details](/docs/user/screens/pipeline-execution-details/) for the run in a pop-up: each step and shard. | |
+| **View Process Errors** | Opens [Process Errors](/docs/user/screens/process-errors/) for the run in a pop-up: the errors its rules raised. | |
 | **View Failure Details** | Opens the run's failure details, the error that stopped it, in a dialog. Empty for a run that did not fail. | |
-| **View Execution Stats** | Opens [CPIPES Execution Details](/docs/user/screens/cpipes-execution-details/) for the run: each step, totalled over its nodes. | |
-| **Resubmit** | Runs the selected run again, on the same inputs, under a new session, with the workspace as it is compiled now. Refused when an input the run read has since been deleted. | `run_pipelines` |
+| **View Execution Stats** | Opens [CPIPES Execution Details](/docs/user/screens/cpipes-execution-details/) for the run in a pop-up: each step, totalled over its nodes. | |
+| **View Incident** | Opens the incidents the run belongs to on the [Incidents](/docs/user/screens/incidents/#finding-a-sessions-incidents) screen: those on its own session, and those of the input it read, including the incident of a feed's standing condition that the input's delivery joined without an incident of its own. | `agent_supervision` |
+| **Resubmit** | Runs the selected run again, on the same inputs, under a new session, with the workspace as it is compiled now. Refused when an input the run read has since been deleted, for a job's failure, which has no pipeline to run again, and when the run's pipeline configuration no longer exists (since release 4.1.26): start the pipeline again instead. | `run_pipelines` |
 | **Get Run Manifest** | Copies the run's manifest to the clipboard: the document a completed run writes, describing what it delivered (see [The run manifest](/docs/developer/compute-pipes/run-manifest/)). Enabled for a completed run only. | `jetstore_read` |
 | **Get Schema Event** | Copies to the clipboard the schema event of the input the run was started from. | `jetstore_read` |
 
@@ -72,12 +90,13 @@ When the browser refuses the clipboard, the text is shown in a dialog instead, t
 An installation can add its own buttons to the last row, each copying a file of the selected run's
 to the clipboard. They are set when JetStore is deployed, and are not in this list.
 
-![The Pipeline Failure Details dialog of the failed run, reading: step reducing03 failed on node 0, while reading the stage files of PharmacyClaim.sharded, the request timed out.](../../../../assets/screenshots/user/screens/home/failure-details.png)
+![The Pipeline Failure Details dialog of the failed run, reading: while reading the stage files of Eligibility.sharded, the request timed out, followed by what the state machine reported, the task's container exited.](../../../../assets/screenshots/user/screens/home/failure-details.png)
 
 ## Data Registry
 
 The input registry: every data set a pipeline can read, the files that arrived and the tables that
-pipelines wrote, the latest first. Its caption is *File and Domain Table Registry*. See
+pipelines wrote, the latest first. The registrations of a deleted session are not listed: a
+deletion marks them deleted (`jetsapi.input_registry_live` holds the others). Its caption is *File and Domain Table Registry*. See
 [Files, file keys and the input registry](/docs/user/concepts/files-and-the-input-registry/#the-input-registry).
 
 ![The Data Registry tab: the CI client's three files of 5 January 2026, registered as source type file in their staging tables, and the three domain tables the Map pipelines wrote from them, each with its session id.](../../../../assets/screenshots/user/screens/home/data-registry.png)
@@ -116,7 +135,7 @@ it has been deleted. It is where sessions are deleted. See
 |---|---|
 | Session ID | the session |
 | Client | its client; `(unknown)` when it could not be read |
-| Source Type | `file` for a file's delivery, `domain_table` for a pipeline's output |
+| Source Type | `file` for a file's delivery, `domain_table` for a pipeline's output, `job` for a job's failure (see *Pipelines Status* above) |
 | Year, Month, Day | its source period; the day is empty for a deleted session |
 | File Key | the file key of the session's input registry entries |
 | Process Name | the pipeline whose run is this session, for a `domain_table` session |
@@ -126,11 +145,12 @@ it has been deleted. It is where sessions are deleted. See
 | Deletion Reason | `user`, `retention` or `orphan` |
 | Deletion Requested By | who deleted it, or `purge` for the retention purge |
 | Deletion Requested At | when |
+| Table Data Purged At | when the scheduled purge deleted the session's rows from the data and staging tables and its process errors, keeping the session; empty while they are kept. Only an installation whose table data has a shorter retention than its sessions fills it (see [Deleting a session](/docs/user/concepts/pipelines-and-sessions/#deleting-a-session)) |
 
 | Button | What it does | Capability |
 |---|---|---|
 | **Delete** | Deletes the selected sessions and every session derived from them. It first lists all of them, and asks you to confirm; nothing is deleted before you do. Disabled for a session whose deletion is already requested or done. | `delete_session` |
-| **Resubmit as Pending** | Copies the run of each selected session into a new session with status `pending`, after you confirm, and starts nothing. A `file` session has no run of its own and is skipped, as is a run that already has a pending copy. Refused when an input the run read is deleted or queued for deletion. The sessions stay selected afterwards. | `run_pipelines` |
+| **Resubmit as Pending** | Copies the run of each selected session into a new session with status `pending`, after you confirm, and starts nothing. A `file` session has no run of its own and is skipped, as is a run that already has a pending copy. Refused when an input the run read is deleted or queued for deletion, and when a run's pipeline configuration no longer exists (since release 4.1.26), naming the run. The sessions stay selected afterwards. | `run_pipelines` |
 | **Refresh** | Reads the table again. | |
 | **Set Filters** | Opens the *Session Registry Filters* dialog, below. | |
 | **Set Session Id** | Asks for session ids, separated by commas, or a range, `from..to`, either end of which may be left empty (`1000..` or `..2000`). | |
@@ -167,7 +187,7 @@ The runs whose session was deleted, by a user or by the installation's retention
 session removes its run from *Pipelines Status* and keeps its row here, so the record of what ran
 survives the data.
 
-![The Archived Pipelines tab, scrolled to its last columns: two archived runs of Patient_Profile_Template, one archived on 6 January 2026 because a user deleted its session, the other on 2 January 2026 by retention.](../../../../assets/screenshots/user/screens/home/archived-pipelines.png)
+![The Archived Pipelines tab, scrolled to its last columns: two archived runs of Patient_Profile_Template, one archived on 6 January 2026 because a user deleted its session, the other on 2 January 2026 by retention; that one skipped two steps, 1 Shard PharmacyClaim Data and 4 Sort PharmacyClaim Data, each with an empty stage.](../../../../assets/screenshots/user/screens/home/archived-pipelines.png)
 
 Its columns are those of *Pipelines Status*, and two more:
 

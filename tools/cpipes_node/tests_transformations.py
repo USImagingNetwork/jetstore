@@ -598,10 +598,12 @@ def test_a_builtin_is_handed_the_builder_env_and_a_site_operator_is_not(
 def test_a_builtin_block_reaches_args_by_a_name_derived_from_the_token():
     """The convention is the contract's, and this derives it rather than listing.
 
-    17 of the 19 transformation tokens name their block `{type}_config`; the two
-    that do not — `aggregate` and `high_freq` — carry no block at all, which is
-    why `getattr(..., None)` is the whole of the rule. Measured over the union's
-    own members, so a twentieth token joins the count by existing.
+    18 of the 20 transformation tokens name their block `{type}_config`; the
+    two that do not — `aggregate` and `high_freq` — carry no block at all,
+    which is why `getattr(..., None)` is the whole of the rule. Measured over
+    the union's own members, so a twenty-first token joins the count by
+    existing. `claim_set_summary` had no block until 2026-11-27, when its
+    `claim_set_summary_config` arrived to name its mode, partial or merge.
     """
     import typing
 
@@ -616,12 +618,12 @@ def test_a_builtin_block_reaches_args_by_a_name_derived_from_the_token():
     for member in members:
         token = typing.get_args(member.model_fields["type"].annotation)[0]
         tokens[token] = f"{token}{graph.CONFIG_SUFFIX}" in member.model_fields
-    assert len(tokens) == 19
+    assert len(tokens) == 20
     assert sorted(t for t, has in tokens.items() if not has) == [
         "aggregate",
         "high_freq",
     ]
-    assert sum(tokens.values()) == 17
+    assert sum(tokens.values()) == 18
 
 
 def test_the_partition_writer_refuses_an_env_it_cannot_read_the_store_from():
@@ -1147,7 +1149,7 @@ def test_an_authored_jets_partition_key_is_the_label_every_node_writes_under(
     """The defect, from the direction that loses data.
 
     A key naming a fixed label makes **every** node write one partition, which
-    is what the step after it needs: `actions_start_reducing_cp.go:190` refuses
+    is what the step after it needs: `StartReducingComputePipes` refuses
     a merge whose input resolves to more than one. Two nodes, two roots, and the
     assertion is that the two roots are the **same literal** — asserting only
     that each contains `member_parts` would pass over a node that appended its
@@ -1182,7 +1184,7 @@ def test_without_a_key_two_nodes_write_two_partitions_and_the_label_is_gos(
 
 
 def test_make_jets_partition_label_is_gos_switch_arm_for_arm():
-    """`MakeJetsPartitionLabel` (`pipe_transformation_partition_writer.go:66`).
+    """`MakeJetsPartitionLabel` (`pipe_transformation_partition_writer.go`).
 
     The six integer arms collapse to one in Python and are asserted through the
     format rather than through a literal, so a change to the `%04dP` width fails
@@ -1347,7 +1349,7 @@ def test_a_document_naming_no_bucket_writes_to_the_nodes_own(tmp_path: Path):
 
 
 def test_a_document_naming_a_bucket_writes_to_that_bucket(tmp_path: Path):
-    """`pipe_transformation_partition_writer.go:486`, end to end.
+    """The external-bucket arm of `NewPartitionWriterTransformationPipe`, end to end.
 
     The positive half is the literal key in the *other* directory; the negative
     half is that the node's own root is empty, which is the assertion that would
@@ -1401,6 +1403,32 @@ def test_an_env_variable_in_the_bucket_is_substituted(tmp_path: Path):
         site_operators=Registry(),
     )
     assert Local(other).list("") == ("corpus/0000P/part0000-0000001.csv",)
+
+
+def test_an_unresolved_bucket_refuses_the_run_before_any_row(tmp_path: Path):
+    """Go's `ClassifyBucket` refusal, made where the node builds the writer.
+
+    The environment supplies no `$CORPUS_OUT_BUCKET`, so the name still holds a
+    `$` after substitution. Go refuses it at startup and again at the writer;
+    this node refuses it when the graph is built, so nothing is written to
+    either store. Before 2026-11-28 the name was handed to the store.
+    """
+    from cpipes_node.errors import StartupError, UnresolvedBucket
+
+    own, other = tmp_path / "own", tmp_path / "other"
+    doc = partition_writer_document(output_channel_block(bucket="$CORPUS_OUT_BUCKET"))
+    path = tmp_path / "pw.pc.json"
+    path.write_text(json.dumps(doc))
+    refusal = r"output channel .*\$CORPUS_OUT_BUCKET.*is unresolved"
+    with pytest.raises(UnresolvedBucket, match=refusal):
+        coordinate(
+            NodeArgs(id=0, pe=1),
+            FileConfigSource(path),
+            store=Local(own, buckets={"corpus-out": other}),
+            site_operators=Registry(),
+        )
+    assert issubclass(UnresolvedBucket, StartupError)
+    assert Local(other).list("") == ()
 
 
 def test_a_bucket_on_a_stage_channel_is_refused(tmp_path: Path):

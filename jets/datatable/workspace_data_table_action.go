@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path/filepath"
 
 	// "strconv"
 	// "time"
@@ -105,7 +104,7 @@ func (ctx *DataTableContext) WorkspaceInsertRows(dataTableAction *DataTableActio
 			//
 			// **The notice falls through to the SQL update rather than being returned.**
 			// Each of these pseudo-tables is an UPDATE on workspace_registry that writes
-			// last_git_log (jets/datatable/sql_stmts.go:236 onward), and that column is
+			// last_git_log (sqlInsertStmts, jets/datatable/sql_stmts.go), and that column is
 			// what the registry screen's "View Last Log" dialog reads. Reporting the
 			// skip through the column the log always travelled by means the UI is told
 			// the usual thing, which happens to say that nothing was done -- no new
@@ -220,6 +219,7 @@ func (ctx *DataTableContext) WorkspaceInsertRows(dataTableAction *DataTableActio
 					FeatureBranch:   dataTableAction.FeatureBranch,
 				})
 				var buf strings.Builder
+				var keepOut []string
 				// The commit pushes the local tree and then deletes every override, so
 				// the local tree must hold the overrides first (syncOverridesToLocal).
 				// Unlike the compile, a commit after a failed sync is refused: it would
@@ -228,17 +228,23 @@ func (ctx *DataTableContext) WorkspaceInsertRows(dataTableAction *DataTableActio
 					buf.WriteString(syncLog)
 					buf.WriteString("Commit not done: the workspace overrides could not be written to the local workspace\n")
 					err = fmt.Errorf("commit not done: %s", strings.TrimSpace(syncLog))
+				} else if keepOut, err = wsfile.OwnedAssetOverrides(ctx.Dbpool, dataTableAction.WorkspaceName); err != nil {
+					buf.WriteString(fmt.Sprintf("Commit not done: %v\n", err))
 				} else {
-					// Commit and push workspace changes and update workspace_registry table
-					gitLog, err = workspaceGit.CommitLocalWorkspace(&gitProfile, wsCommitMessage)
+					// Commit and push workspace changes and update workspace_registry table.
+					// The overrides of JetStore-owned assets are left out of the commit
+					// and kept as overrides: in the repository they would make
+					// the next build's install refuse the workspace.
+					gitLog, err = workspaceGit.CommitLocalWorkspace(&gitProfile, wsCommitMessage, keepOut...)
 					buf.WriteString(gitLog)
 					buf.WriteString("\n")
 				}
 				if err != nil {
 					status = "error"
 				} else {
-					// Delete all workspace overrides w/o restaure from stash
-					err = wsfile.DeleteAllFileChanges(ctx.Dbpool, dataTableAction.WorkspaceName, false, true)
+					// Delete all workspace overrides w/o restaure from stash, but those
+					// the commit left out
+					err = wsfile.DeleteAllFileChanges(ctx.Dbpool, dataTableAction.WorkspaceName, false, true, keepOut...)
 					if err != nil {
 						status = "error"
 					}
@@ -469,8 +475,8 @@ func (ctx *DataTableContext) WorkspaceInsertRows(dataTableAction *DataTableActio
 			if dataTableAction.WorkspaceName == "" {
 				return nil, http.StatusBadRequest, fmt.Errorf("invalid request for compile_workspace, missing workspace_name")
 			}
-			// Refuse a row that is not the active workspace (I-4), and a compile while
-			// rules unit tests of the workspace are queued or executing (AC.5); the
+			// Refuse a row that is not the active workspace, and a compile while
+			// rules unit tests of the workspace are queued or executing; the
 			// claim writes the status below before a test request can look for it.
 			// compile_workspace names the row by key, compile_workspace_by_name by
 			// workspace name.
@@ -607,7 +613,7 @@ func (ctx *DataTableContext) DoWorkspaceReadAction(dataTableAction *DataTableAct
 		// refused with the sentence the test run itself is refused with
 		// (activeWorkspaceRefusal), rather than failing on a workspace.db that a
 		// workspace this server never compiled does not have -- found by the
-		// browser pass (rules_unit_test_harness AG.1).
+		// browser pass.
 		//
 		// **Scoped to unit_tests, not to every workspace.db read.** The IDE's own
 		// tables (wsJetRulesTable and the other ws*Table documents) read $SCHEMA
@@ -634,7 +640,12 @@ func (ctx *DataTableContext) DoWorkspaceReadAction(dataTableAction *DataTableAct
 			return nil, http.StatusInternalServerError, txErr
 		}
 		defer tx.Rollback(context.Background())
-		resultRows, _, err = execQuery(tx, dataTableAction, &query)
+		// On PostgreSQL the sort column and the tiebreaker are each ordered in
+		// the column's own type (buildReadQuery).
+		query, nbrRowsQuery, err = dataTableAction.buildReadQuery(context.Background(), tx)
+		if err == nil {
+			resultRows, _, err = execQuery(tx, dataTableAction, &query)
+		}
 		if err != nil {
 			return nil, http.StatusInternalServerError,
 				fmt.Errorf("while executing query from tables %s: %v", dataTableAction.FromClauses[0].Table, err)
@@ -823,7 +834,7 @@ func (ctx *DataTableContext) WorkspaceQueryStructure(dataTableAction *DataTableA
 
 	switch requestType {
 	case "workspace_file_structure":
-		// The section list, the file-suffix filters and — the part C.1 added —
+		// The section list, the file-suffix filters and — the part added last —
 		// which sections have a compiled view of `workspace.db` all live in one
 		// table now, wsfile.WorkspaceSections. This used to be eight
 		// near-identical blocks with copy-pasted error handling, and the client
@@ -862,130 +873,155 @@ func (ctx *DataTableContext) WorkspaceQueryStructure(dataTableAction *DataTableA
 }
 
 // AddWorkspaceFile --------------------------------------------------------------------------
-// Function to add a workspace file
-func (ctx *DataTableContext) addWorkspaceFile(dataTableAction *DataTableAction, _ string) (err error) {
-	workspaceName := dataTableAction.WorkspaceName
-	if workspaceName == "" {
-		err = fmt.Errorf("GetWorkspaceFileContent: missing workspace_name")
-		log.Println(err)
-		return
-	}
-	for ipos := range dataTableAction.Data {
-		request := dataTableAction.Data[ipos]
-		wsFileName := request["source_file_name"]
-		if wsFileName == nil {
-			err = fmt.Errorf("GetWorkspaceFileContent: missing file_name")
-			log.Println(err)
-			return
-		}
-		var fileName string
-		fileName, err = url.QueryUnescape(wsFileName.(string))
-		if err != nil {
-			log.Println(err)
-			return
-		}
-		// Confine the file path within the workspace directory (CWE-73)
-		var fullFileName string
-		fullFileName, err = wsfile.ResolveWorkspacePath(workspaceName, fileName)
-		if err != nil {
-			log.Println(err)
-			return
-		}
-
-		// Create an empty file to local workspace
-		var myfile *os.File
-		fileDir := filepath.Dir(fullFileName)
-		if err = os.MkdirAll(fileDir, 0770); err != nil {
-			err = fmt.Errorf("while creating file directory structure: %v", err)
-			log.Println(err)
-			return
-		}
-
-		myfile, err = os.Create(fullFileName)
-		if err != nil {
-			err = fmt.Errorf("while creating workspace file: %v", err)
-			log.Println(err)
-			return
-		}
-		myfile.Close()
-	}
-	return
-}
-
-// AddWorkspaceFile
+// AddWorkspaceFile is the `add_workspace_file` action, the compiled views' *Add
+// File*: an empty file for each row's `source_file_name`.
+//
+// **It is an added file like any other since 2026-11-22**, checked and written
+// by addCheckedFiles (workspace_add_files.go), so it is an override in
+// jetsapi.workspace_changes, kept by every start and listed in Workspace
+// Changes. Until then it created the file on disk only, so the next start of
+// an installation lost it, and it created it with os.Create, so naming a file
+// that was there emptied it with nothing recorded. Now a name that is there,
+// or that the IDE does not list, or whose empty content a validator refuses
+// (an empty `.json` is not JSON), is refused with the reason, and nothing is
+// written.
 func (ctx *DataTableContext) AddWorkspaceFile(dataTableAction *DataTableAction, token string) (rb *[]byte, httpStatus int, err error) {
-	_, err2 := ctx.VerifyUserPermission(&SqlInsertDefinition{Capability: "workspace_ide"}, token)
+	signedIn, err2 := ctx.VerifyUserPermission(&SqlInsertDefinition{Capability: "workspace_ide"}, token)
 	if err2 != nil {
 		httpStatus, err = RefusalFor(err2)
 		return
 	}
-	httpStatus = http.StatusOK
-	err = ctx.addWorkspaceFile(dataTableAction, token)
+	root, err := workspaceRoot(dataTableAction)
 	if err != nil {
-		httpStatus = http.StatusBadRequest
-		return
+		log.Println(err)
+		return nil, http.StatusBadRequest, fmt.Errorf("AddWorkspaceFile: %v", err)
+	}
+	rows := make([]map[string]any, 0, len(dataTableAction.Data))
+	for _, request := range dataTableAction.Data {
+		rows = append(rows, map[string]any{"file_name": request["source_file_name"], "file_content": ""})
+	}
+	files, err := readAddedFiles(rows)
+	if err != nil {
+		log.Println(err)
+		return nil, http.StatusBadRequest, fmt.Errorf("AddWorkspaceFile: %v", err)
+	}
+	if _, httpStatus, err = addCheckedFiles(dataTableAction.WorkspaceName, root, files,
+		func(name, content string) error {
+			return wsfile.SaveContent(ctx.Dbpool, dataTableAction.WorkspaceName, name, content, signedIn.Email)
+		}); err != nil {
+		return nil, httpStatus, err
 	}
 	dataTableAction.Action = "workspace_query_structure"
 	dataTableAction.FromClauses = []FromClause{{Table: "workspace_file_structure"}}
 	return ctx.WorkspaceQueryStructure(dataTableAction, token)
 }
 
-// DeleteWorkspaceFile
+// DeleteWorkspaceFile is the `delete_workspace_files` action: each row's
+// `source_file_name` removed from disk and recorded as deleted, so that it
+// stays deleted across a start (wsfile.DeleteContent).
+//
+// **Until release 4.1.26 a delete was recorded as an empty override**, which
+// every start wrote back, so a file deleted in the IDE came back empty at the
+// next start and a commit pushed it emptied. The override was also written
+// before the file was removed, and the write made the file, so a name with no
+// file answered success and made an empty file at the next start; such a row
+// is now refused before anything is deleted.
+//
+// **It refuses what the IDE would not let you save or add, since release
+// 4.1.26** (deleteRefusal): a file the IDE shows read-only, a file the IDE does
+// not list, and a file where the workspace guide's generated pages go. Until
+// then a direct request could delete any file in the workspace, a README
+// outside docs/ included. The rows are checked before any is deleted, so a
+// refused row deletes nothing.
 func (ctx *DataTableContext) DeleteWorkspaceFile(dataTableAction *DataTableAction, token string) (rb *[]byte, httpStatus int, err error) {
 	signedIn, err2 := ctx.VerifyUserPermission(&SqlInsertDefinition{Capability: "workspace_ide"}, token)
 	if err2 != nil {
 		httpStatus, err = RefusalFor(err2)
 		return
 	}
-	httpStatus = http.StatusOK
 	workspaceName := dataTableAction.WorkspaceName
-	if workspaceName == "" {
-		err = fmt.Errorf("GetWorkspaceFileContent: missing workspace_name")
-		log.Println(err)
-		httpStatus = http.StatusBadRequest
+	httpStatus, err = deleteWorkspaceFiles(workspaceName, dataTableAction.Data, func(fileName string) error {
+		return wsfile.DeleteContent(ctx.Dbpool, workspaceName, fileName, signedIn.Email)
+	})
+	if err != nil {
 		return
 	}
-	for ipos := range dataTableAction.Data {
-		request := dataTableAction.Data[ipos]
-		wsFileName := request["source_file_name"]
-		if wsFileName == nil {
-			err = fmt.Errorf("GetWorkspaceFileContent: missing file_name")
+	dataTableAction.Action = "workspace_query_structure"
+	dataTableAction.FromClauses = []FromClause{{Table: "workspace_file_structure"}}
+	return ctx.WorkspaceQueryStructure(dataTableAction, token)
+}
+
+// deleteWorkspaceFiles is DeleteWorkspaceFile once the user's capability is
+// established: every row is checked, a file that is not there included, then
+// each file is deleted with deleteFile. It answers 200 or the refusal's status.
+func deleteWorkspaceFiles(workspaceName string, rows []map[string]any,
+	deleteFile func(fileName string) error) (httpStatus int, err error) {
+	if workspaceName == "" {
+		err = fmt.Errorf("DeleteWorkspaceFile: missing workspace_name")
+		log.Println(err)
+		return http.StatusBadRequest, err
+	}
+	targets := make([]string, 0, len(rows))
+	for _, request := range rows {
+		wsFileName, ok := request["source_file_name"].(string)
+		if !ok {
+			err = fmt.Errorf("DeleteWorkspaceFile: missing source_file_name")
 			log.Println(err)
-			httpStatus = http.StatusBadRequest
-			return
+			return http.StatusBadRequest, err
 		}
 		var fileName string
-		if fileName, err = url.QueryUnescape(wsFileName.(string)); err != nil {
+		if fileName, err = url.QueryUnescape(wsFileName); err != nil {
 			log.Println(err)
-			httpStatus = http.StatusBadRequest
-			return
+			return http.StatusBadRequest, err
 		}
 		// Confine the file path within the workspace directory (CWE-73)
 		var fullFileName string
 		if fullFileName, err = wsfile.ResolveWorkspacePath(workspaceName, fileName); err != nil {
 			log.Println(err)
-			httpStatus = http.StatusBadRequest
-			return
+			return http.StatusBadRequest, err
 		}
-		// Write empty file to local workspace & db
-		if err = wsfile.SaveContent(ctx.Dbpool, workspaceName, fileName, "", signedIn.Email); err != nil {
+		if err = deleteRefusal(fileName); err != nil {
 			log.Println(err)
-			httpStatus = http.StatusBadRequest
-			return
+			return http.StatusBadRequest, err
 		}
-
-		// Delete the local file
-		err = os.Remove(fullFileName)
-		if err != nil {
-			err = fmt.Errorf("while removing workspace file: %v", err)
+		// A file that is not there is refused with the others, before any is
+		// deleted (wsfile.DeleteContent checks again as it deletes).
+		if info, statErr := os.Lstat(fullFileName); statErr != nil || !info.Mode().IsRegular() {
+			err = fmt.Errorf("DeleteWorkspaceFile: %s cannot be deleted: the workspace has no such file", fileName)
 			log.Println(err)
-			httpStatus = http.StatusBadRequest
-			return
+			return http.StatusBadRequest, err
+		}
+		targets = append(targets, fileName)
+	}
+	for _, fileName := range targets {
+		if err = deleteFile(fileName); err != nil {
+			log.Println(err)
+			return http.StatusBadRequest, err
 		}
 	}
-	dataTableAction.Action = "workspace_query_structure"
-	dataTableAction.FromClauses = []FromClause{{Table: "workspace_file_structure"}}
-	return ctx.WorkspaceQueryStructure(dataTableAction, token)
+	return http.StatusOK, nil
+}
+
+// deleteRefusal is why the file at the workspace-relative fileName may not be
+// deleted from the IDE, or nil: the checks a save and an add make of the name
+// (checkWorkspaceFileIn, checkAddedFiles), so that deleting is no wider than
+// saving. A file the IDE shows read-only (wsfile.IsReadOnly), a file the IDE
+// does not list (wsfile.ListedInIde), and a file where the workspace guide's
+// generated pages go (wsfile.IsGeneratedDocsPath), which are made from the
+// compiled workspace rather than edited. (Until release 4.1.26 a deletion
+// there also recorded an empty file, on which the next UI image build would
+// fail.)
+func deleteRefusal(fileName string) error {
+	switch {
+	case wsfile.IsReadOnly(fileName):
+		return fmt.Errorf("%s is read-only in the workspace IDE; delete it in the workspace repository", fileName)
+	case !wsfile.ListedInIde(fileName):
+		return fmt.Errorf("%s cannot be deleted: the IDE lists no file there", fileName)
+	case wsfile.IsGeneratedDocsPath(fileName):
+		return fmt.Errorf("%s cannot be deleted: docs/reference/ is generated, the workspace guide's pages "+
+			"made from the compiled workspace", fileName)
+	}
+	return nil
 }
 
 // GetWorkspaceFileContent --------------------------------------------------------------------------
@@ -1038,7 +1074,7 @@ func documentPathOK(fileName string) bool {
 // **Why this exists beside GetWorkspaceFileContent, which reads any workspace
 // file.** That one gates on `workspace_ide`, and `jets_init_db.sql` grants
 // `workspace_ide` to `knowledge_engineer` alone. Since the eleven flows became
-// workspace assets (ui_refresh's X.5, 2026-08-26) the React app reads its flow
+// workspace assets (2026-08-26) the React app reads its flow
 // documents at run time, so the IDE's capability had become the capability
 // required to *use a flow* — and `ops_user` and `client_advocate`, who hold
 // `jetstore_read` and `run_pipelines`, could no longer open one. They are the
@@ -1146,7 +1182,7 @@ func (ctx *DataTableContext) SaveWorkspaceFileContent(dataTableAction *DataTable
 	}
 
 	// Validate structured files before writing them. Two steps, in this order,
-	// and the order is the agreement with the agentic_ai stream (Q-3):
+	// and the order was agreed before either side of the table was written:
 	//
 	//  1. **Well-formedness, for anything ending .json.** It is a precondition for
 	//     every structured check, so doing it once keeps one bad file from
@@ -1238,10 +1274,10 @@ func (ctx *DataTableContext) DeleteWorkspaceChanges(dataTableAction *DataTableAc
 		// off** (see the comment there): the clear is what would have replaced the
 		// pristine snapshot with an edited one.
 		//
-		// This was gated shut for one revision of Phase 6, before that fix existed,
+		// This was gated shut for one revision, before that fix existed,
 		// on the ground that the row is the only copy of the edit. It is the only
 		// copy, and with a pristine stash the revert is still what the user asked
-		// for. Q-89.
+		// for.
 		err = wsfile.DeleteFileChange(ctx.Dbpool, workspaceName, wsFileName.(string))
 		if err != nil {
 			httpStatus = http.StatusBadRequest
@@ -1272,7 +1308,7 @@ func (ctx *DataTableContext) DeleteAllWorkspaceChanges(dataTableAction *DataTabl
 	}
 	// Runs whether or not git is on; `DeleteWorkspaceChanges` above carries the
 	// argument, which is that the stash a no-git deployment restores from is
-	// pristine by construction and stays that way. Q-89.
+	// pristine by construction and stays that way.
 	//
 	// **Note the asymmetry with `commit_workspace`, which is still skipped when
 	// git is off.** That call passes `restaureFromStash` false: it drops the rows
