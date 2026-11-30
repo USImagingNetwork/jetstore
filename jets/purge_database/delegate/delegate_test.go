@@ -1,10 +1,11 @@
 package delegate
 
 // The rules unit test purge against a real PostgreSQL. Skipped unless
-// JETS_TEST_DSN names one; it recreates the two tables in a database of its own,
-// rut_ac_purge. Locally:
+// JETS_TEST_DSN names one; it creates the two tables in a database of its own,
+// the package's test database's name and _delegate_test, dropped when the test
+// ends (jets/dbtest). Locally:
 //
-//	docker run -d --rm --name rut-ac-pg -e POSTGRES_PASSWORD=pw -p 5471:5432 postgres:16
+//	docker run -d --rm --name jets-5471-pg -e POSTGRES_PASSWORD=pw -p 5471:5432 postgres:16
 //	JETS_TEST_DSN=postgres://postgres:pw@localhost:5471/postgres \
 //	  go test -count=1 ./jets/purge_database/delegate/
 
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/artisoft-io/jetstore/jets/dbtest"
 	"github.com/artisoft-io/jetstore/jets/schema"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -27,21 +29,9 @@ func purgeTestDB(t *testing.T) *pgxpool.Pool {
 		t.Skip("JETS_TEST_DSN is not set; see the header of this file")
 	}
 	ctx := context.Background()
-	admin, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var n int
-	_ = admin.QueryRow(ctx, "SELECT count(*) FROM pg_database WHERE datname = 'rut_ac_purge'").Scan(&n)
-	if n == 0 {
-		if _, err = admin.Exec(ctx, "CREATE DATABASE rut_ac_purge"); err != nil {
-			admin.Close()
-			t.Fatal(err)
-		}
-	}
-	admin.Close()
+	name := dbtest.CreateDatabase(t, "delegate_test")
 	u, _ := url.Parse(dsn)
-	u.Path = "/rut_ac_purge"
+	u.Path = "/" + name
 	pool, err := pgxpool.New(ctx, u.String())
 	if err != nil {
 		t.Fatal(err)
@@ -93,7 +83,17 @@ func TestPurgeRulesUnitTestRuns(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	runs, checks := purgeRulesUnitTestRuns(pool, time.Now().Add(-30*24*time.Hour))
+	// A dry run counts what a real run deletes and leaves every row.
+	runs, checks := purgeRulesUnitTestRuns(pool, time.Now().Add(-30*24*time.Hour), true)
+	if runs != 2 || checks != 2 {
+		t.Errorf("the dry run counts %d runs and %d checks, want 2 and 2", runs, checks)
+	}
+	var left int
+	_ = pool.QueryRow(ctx, `SELECT count(*) FROM jetsapi.rules_unit_test_execution`).Scan(&left)
+	if left != len(keys) {
+		t.Errorf("the dry run left %d of %d runs", left, len(keys))
+	}
+	runs, checks = purgeRulesUnitTestRuns(pool, time.Now().Add(-30*24*time.Hour), false)
 	if runs != 2 || checks != 2 {
 		t.Errorf("purged %d runs and %d checks, want 2 and 2", runs, checks)
 	}
@@ -126,7 +126,16 @@ func TestPurgeDetectionRuns(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if n := purgeDetectionRuns(pool, time.Now().Add(-30*24*time.Hour)); n != 2 {
+	// A dry run counts what a real run deletes and leaves every row.
+	if n := purgeDetectionRuns(pool, time.Now().Add(-30*24*time.Hour), true); n != 2 {
+		t.Errorf("the dry run counts %d, want 2", n)
+	}
+	var left int
+	_ = pool.QueryRow(ctx, `SELECT count(*) FROM jetsapi.agentic_detection_run`).Scan(&left)
+	if left != len(rows) {
+		t.Errorf("the dry run left %d of %d records", left, len(rows))
+	}
+	if n := purgeDetectionRuns(pool, time.Now().Add(-30*24*time.Hour), false); n != 2 {
 		t.Errorf("purged %d, want 2", n)
 	}
 	for ref, want := range map[string]int{"old ok": 0, "old failed": 0, "old requested": 1, "recent ok": 1} {

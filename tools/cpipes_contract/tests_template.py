@@ -252,13 +252,13 @@ def _round_trip():
     return tpl, target, cfg, findings
 
 
-def test_criterion_21_the_template_is_clean_and_expands():
+def test_the_map_claim_template_is_clean_and_expands():
     tpl, _, _, findings = _round_trip()
     assert check(tpl, SCHEMA, None, HERE / "matrix")[0] == []
     assert findings == []
 
 
-def test_criterion_21_the_expansion_validates_under_the_2b_schema():
+def test_the_map_claim_expansion_validates_under_the_contract_schema():
     import jsonschema
 
     _, _, cfg, _ = _round_trip()
@@ -268,18 +268,28 @@ def test_criterion_21_the_expansion_validates_under_the_2b_schema():
     assert list(v.iter_errors(cfg)) == []
 
 
-def test_criterion_21_the_expansion_regenerates_its_target_exactly():
-    """The round trip is what makes the criterion checkable rather than plausible.
+def test_the_map_claim_expansion_regenerates_its_target_exactly():
+    """The round trip is what makes the claim checkable rather than plausible.
 
     A template derived from a live config, expanded with payload recovered from that
     same config, must reproduce it byte for byte. Anything less and the mechanism is
     losing or inventing something, and no amount of validating would show which.
 
-    `ValidatePipeSpecConfig` is the criterion's other half and is not run from here -
+    `ValidatePipeSpecConfig` is the other half of the check and is not run from here -
     it needs the Go harness. Both the expansion and the target return
-    `{"ok": true, "steps": 8}`, checked 2026-08-20:
+    `{"ok": true, "steps": 8}`, checked 2026-08-20 and again 2026-11-27:
 
         go run ./tools/cpipes_contract/harness < cases.json
+
+    **The target is the live configuration, not a snapshot of it, and that is the
+    point rather than a convenience.** It says the mechanism holds *on a live
+    config*, so when the workspace's configuration changes this test fails, and the
+    repair is to re-derive the template's body from the configuration as it now is
+    (every step but the repeated load stages, verbatim), not to pin the target. It
+    failed that way on 2026-11-27, when the configuration had gained two context
+    defaults, `latest_session_only` on a stage read, and `calculate_span_of` and
+    `retain_window` on its `map_record`; the schema already described all four, so
+    re-deriving the body was the whole repair.
     """
     _, target, cfg, _ = _round_trip()
     assert json.dumps(cfg, sort_keys=True) == json.dumps(target, sort_keys=True)
@@ -428,7 +438,7 @@ def test_the_reproduction_binds_the_notification_keys_from_the_config():
     assert [c["key"] for c in cfg["context"]] == [c["key"] for c in target["context"]]
 
 
-def test_criterion_23_two_of_the_five_non_exact_reproduce_exactly():
+def test_two_of_the_five_non_exact_qc_configs_reproduce_exactly():
     """An earlier experiment left five `qc_*` configs short of byte-for-byte. Two now are.
 
     The test asks for one. `qc_participation` (14 diffs at first) and
@@ -584,7 +594,7 @@ def test_the_status_filter_carries_its_substring_rather_than_deriving_it():
 
     **The binding here is written out rather than read from `workspaces/`**, so this
     asserts a property of the template and not a count in a repository this one does not
-    control; `test_criterion_23_two_of_the_five_non_exact_reproduce_exactly` is where the
+    control; `test_two_of_the_five_non_exact_qc_configs_reproduce_exactly` is where the
     live configs have their say.
     """
     target = _corpus_config(f"{QC}/qc_participation.pc.json")
@@ -695,12 +705,24 @@ def test_the_fixtures_fill_two_of_the_twenty_five_empty_types():
     # operator's five and the infer operator's three, from the patient_profile pair,
     # and the site operator's two. **The paragraph above saying a site operator can
     # never have a library part was wrong**: its *shape* belongs to the deployment, but
-    # a corpus can still hold one, and jets_ws's healthcare_corpus pipeline does. Two
+    # a corpus can still hold one, and a jets_ws pipeline does. Two
     # joined: `OllamaSpec` and `TransformationSpecOllama`, whose one instance became an
     # infer step when patient_profile stated its briefing step once for either backend.
     # The fixtures hold an `OllamaSpec`, so they now fill three: the claim the pin
     # protects - that the fixtures concentrate where the corpus is thin - gains one.
-    assert len(cov["empty"]) == 31
+    #
+    # **33 on 2026-11-27.** `RetainWindowSpec` (2026-11-24) arrived with no corpus
+    # instance and without a re-pin, so the assertion was already failing at 32;
+    # `TransformationSpecClaimSetSummary` is the claim_set_summary operator's, which
+    # ships before the first configuration that uses it.
+    #
+    # **34 the same day**: `ClaimSetSummarySpec`, the operator's configuration block,
+    # arrived with its two modes, for the same reason.
+    #
+    # **33 on 2026-11-29**, when the library was regenerated after three pipeline
+    # configurations left the corpus: `RetainWindowSpec` left `empty`, its first four
+    # corpus instances having arrived in the mapping pipelines of one workspace since.
+    assert len(cov["empty"]) == 33
     assert cov["filled_by_fixtures"] == ["DomainKeysSpec", "OllamaServerSpec", "OllamaSpec"]
 
 

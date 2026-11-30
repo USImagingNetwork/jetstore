@@ -7,7 +7,7 @@ package main
 // the statement on a scratch PostgreSQL named by JETS_TEST_DSN, skipped when it
 // is unset, in a database of its own built by jets/sessionpurge/purgetest:
 //
-//	docker run -d --rm --name srg-g-pg -e POSTGRES_PASSWORD=pw -p 55434:5432 postgres:16
+//	docker run -d --rm --name registry-view-pg -e POSTGRES_PASSWORD=pw -p 55434:5432 postgres:16
 //	JETS_TEST_DSN=postgres://postgres:pw@localhost:55434/postgres \
 //	  go test -count=1 -run SessionRegistryView ./jets/update_db/
 //
@@ -51,6 +51,11 @@ var sessionRegistryViewExtras = []string{
 	"year", "month", "day", "file_key_date",
 }
 
+// The columns of session_registry added after the view was deployed, which the
+// view appends after its extras, in order: CREATE OR REPLACE VIEW cannot insert
+// a column before one a deployed view already has.
+var sessionRegistryViewAppended = []string{"table_data_purged_at"}
+
 // selectNames returns the output names of a select list: the alias after AS,
 // else the column after its table prefix. Commas inside parentheses or a
 // string literal do not split.
@@ -90,13 +95,14 @@ func selectNames(list string) []string {
 }
 
 // Both sides of the view select session_registry's columns, in jets_schema.json's
-// order, then the extras, in order. No database needed.
+// order, then the extras, in order, then the registry's columns appended later.
+// No database needed.
 func TestSessionRegistryViewColumns(t *testing.T) {
 	var want []string
 	for _, d := range purgetest.SchemaDefinitions(t) {
 		if d.TableName == "session_registry" {
 			for _, c := range d.Columns {
-				if !c.Deleted {
+				if !c.Deleted && !slices.Contains(sessionRegistryViewAppended, c.ColumnName) {
 					want = append(want, c.ColumnName)
 				}
 			}
@@ -106,6 +112,7 @@ func TestSessionRegistryViewColumns(t *testing.T) {
 		t.Fatal("jets_schema.json has no table session_registry")
 	}
 	want = append(want, sessionRegistryViewExtras...)
+	want = append(want, sessionRegistryViewAppended...)
 
 	sides := strings.Split(sessionRegistryViewStatement(t), "UNION ALL")
 	if len(sides) != 2 {
@@ -136,7 +143,7 @@ type viewRow struct {
 // user deletions, and only those; session_num numeric or NULL; and the
 // where-clause shapes the tab sends.
 func TestSessionRegistryView(t *testing.T) {
-	pool := purgetest.DB(t, "srg_session_registry_view")
+	pool := purgetest.DB(t, "session_registry_view_test")
 	ctx := context.Background()
 	purgetest.Exec(t, pool, sessionRegistryViewStatement(t))
 	// The period every registered session below names (key 1), and a second day

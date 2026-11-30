@@ -13,8 +13,10 @@ package compute_pipes
 type ContractField struct {
 	// Required is true when an authored document must carry the field.
 	Required bool
-	// RequiredWhen carries the conditional-requirement expression
-	// (e.g. "absent(expr_pos)") when the requirement is conditional.
+	// RequiredWhen carries the conditional-requirement expression when the
+	// requirement is conditional: clauses present(k), absent(k) and
+	// equals(k, v), joined by " and " (e.g. "absent(expr_pos)",
+	// "equals(claim_set_summary_config.mode, partial)").
 	RequiredWhen string
 	// Values is the closed value range for enum-like string fields, nil
 	// when the field is free-form.
@@ -104,6 +106,10 @@ var CpipesContract = map[string]map[string]ContractField{
 		"name":                   {Required: true},
 		"same_columns_as_input":  {},
 	},
+	"ClaimSetSummarySpec/*": {
+		"comment": {},
+		"mode":    {Required: true, Values: []string{"partial", "merge"}},
+	},
 	"ClusterShardingInfo/*": {
 		"max_nbr_partitions":  {},
 		"multi_step_sharding": {},
@@ -192,6 +198,7 @@ var CpipesContract = map[string]map[string]ContractField{
 		"source_period_key":    {},
 		"sources_config":       {},
 		"stage_file_keys":      {},
+		"step_index":           {},
 		"user_email":           {},
 	},
 	"ComputePipesConfig/*": {
@@ -286,7 +293,7 @@ var CpipesContract = map[string]map[string]ContractField{
 	},
 	"DistinctSpec/*": {
 		"comment":     {},
-		"distinct_on": {},
+		"distinct_on": {Required: true},
 	},
 	"DomainKeyInfo/*": {
 		"key_expr":    {Required: true},
@@ -465,7 +472,7 @@ var CpipesContract = map[string]map[string]ContractField{
 		"source":      {Values: []string{"response", "raw_response", "envelope", "thinking", "model_name"}},
 	},
 	"InferSpec/*": {
-		"api":                       {Values: []string{"chat", "completions"}},
+		"api":                       {Values: []string{"chat", "completions", "generate"}},
 		"backend":                   {},
 		"comment":                   {},
 		"connect_timeout_sec":       {},
@@ -616,7 +623,7 @@ var CpipesContract = map[string]map[string]ContractField{
 		"optimizer_statistics":       {},
 		"output_channels":            {Required: true},
 		"pool_size":                  {},
-		"process_name":               {},
+		"process_name":               {Required: true},
 		"rule_config":                {},
 		"use_jet_rules_go":           {},
 		"use_jet_rules_native":       {},
@@ -674,6 +681,7 @@ var CpipesContract = map[string]map[string]ContractField{
 		"rdf_type":           {},
 	},
 	"MapRecordSpec/*": {
+		"calculate_span_of":       {},
 		"comment":                 {},
 		"error_channel":           {},
 		"fail_on_error":           {},
@@ -681,6 +689,7 @@ var CpipesContract = map[string]map[string]ContractField{
 		"is_debug":                {},
 		"max_error_count":         {},
 		"on_error":                {Values: []string{"pass_through", "drop", "fail"}},
+		"retain_window":           {},
 	},
 	"MergeFileSpec/*": {
 		"comment":                     {},
@@ -941,6 +950,11 @@ var CpipesContract = map[string]map[string]ContractField{
 		"s3_copy_file_config": {Required: true},
 		"type":                {Required: true},
 		"when":                {},
+	},
+	"RetainWindowSpec/*": {
+		"column":                {Required: true},
+		"days_after_file_date":  {},
+		"days_before_file_date": {Required: true},
 	},
 	"S3CopyFileSpec/*": {
 		"comment":          {},
@@ -1244,6 +1258,14 @@ var CpipesContract = map[string]map[string]ContractField{
 		"output_channel":     {Required: true},
 		"type":               {Required: true},
 		"when":               {},
+	},
+	"TransformationSpec/claim_set_summary": {
+		"claim_set_summary_config": {Required: true},
+		"comment":                  {},
+		"conditional_config":       {},
+		"output_channel":           {RequiredWhen: "equals(claim_set_summary_config.mode, partial)"},
+		"type":                     {Required: true},
+		"when":                     {},
 	},
 	"TransformationSpec/clustering": {
 		"clustering_config":  {Required: true},

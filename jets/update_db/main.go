@@ -36,7 +36,7 @@ var dropExisting = flag.Bool("drop", false, "drop existing domain table (ALL DOM
 var usingSshTunnel = flag.Bool("usingSshTunnel", false, "Connect  to DB using ssh tunnel (expecting the ssh open)")
 var clients = flag.String("clients", "", "list of clients to load config, alternate to -initWorkspaceDb")
 var migrateDb = flag.Bool("migrateDb", false, "migrate JetStore system table to latest version (default: false)")
-var initWorkspaceDb = flag.Bool("initWorkspaceDb", false, "initialize the jetsapi database with base and all client-specific scripts (default: false)")
+var initWorkspaceDb = flag.Bool("initWorkspaceDb", false, "initialize the jetsapi database with all client-specific scripts, not the base ones: pair it with -initBaseWorkspaceDb (default: false)")
 var initBaseWorkspaceDb = flag.Bool("initBaseWorkspaceDb", false, "initialize the jetsapi database, base init only (default: false)")
 var dsn, dsnJson, jetsDbInitPath, jetsDbInitScriptPath, awsRegion, awsDsnSecret string
 var dbPoolSize int = 5
@@ -161,10 +161,12 @@ func doJob() error {
 	// **This stage is unconditional and it is what makes the whole binary
 	// downstream of the workspace compile**: build/tables.json is written by the
 	// compile (`compileWorkspaceV2`,
-	// `jets/workspace/compile_workspace_v2.go:297`) and is gitignored in every
+	// `jets/workspace/compile_workspace_v2.go`) and is gitignored in every
 	// workspace, so there is no flag combination under which update_db can be run
-	// before one. That is why the system half was lifted into jets/migratedb
-	// rather than reached here with a new flag.
+	// before one. (Since 2026-11-14 JETSTORE_DEV_MODE, a workstation setting, is
+	// the exception: a missing file skips this stage, see readTableMap.) That is
+	// why the system half was lifted into jets/migratedb rather than reached here
+	// with a new flag.
 	log.Println("-- Create / Update JetStore Domain Tables")
 	fpath := fmt.Sprintf("%s/%s/build/tables.json", workspaceHome, wprefix)
 	_, devMode := os.LookupEnv("JETSTORE_DEV_MODE")

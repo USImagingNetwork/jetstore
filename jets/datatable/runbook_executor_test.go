@@ -5,10 +5,10 @@ package datatable
 // through the operations /runbook calls and the executor's own step loop.
 //
 // Skipped unless JETS_TEST_DSN names a PostgreSQL. The tests create a database of
-// their own, rbk_ab_datatable, and recreate the tables they use in it on every
+// their own, runbook_executor_test, and recreate the tables they use in it on every
 // test, from the shipped jets_schema.json. Locally:
 //
-//	docker run -d --rm --name rbk-ab-pg -e POSTGRES_PASSWORD=pw -p 5481:5432 postgres:16-alpine
+//	docker run -d --rm --name runbook-pg -e POSTGRES_PASSWORD=pw -p 5481:5432 postgres:16-alpine
 //	JETS_TEST_DSN=postgres://postgres:pw@localhost:5481/postgres \
 //	  go test -count=1 -run Runbook ./jets/datatable/
 //
@@ -19,6 +19,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -86,7 +87,7 @@ type rbkFixture struct {
 
 func rbkDB(t *testing.T) *pgxpool.Pool {
 	t.Helper()
-	return scratchDatabase(t, "rbk_ab_datatable")
+	return scratchDatabase(t, "runbook_executor_test")
 }
 
 func newRbkFixture(t *testing.T) *rbkFixture {
@@ -273,7 +274,7 @@ INSERT INTO public.rbk_target (n, label) SELECT g, :label FROM generate_series(1
 	"after": `SELECT count(*)::integer AS rows FROM public.rbk_target`,
 }
 
-// Criterion 1: a ddl stops for Accept or Deny with its statement, bound values
+// A ddl stops for Accept or Deny with its statement, bound values
 // and preview; it runs, as the person who accepted it, only on Accept.
 func TestRunbookDDLStopsForConfirmationAndRunsOnAccept(t *testing.T) {
 	f := newRbkFixture(t)
@@ -348,7 +349,7 @@ func TestRunbookDDLStopsForConfirmationAndRunsOnAccept(t *testing.T) {
 	}
 }
 
-// Criterion 1, the other half: Deny does not run the ddl. Continue after a
+// Deny does not run the ddl. Continue after a
 // deny skips it and keeps the denial; Retry asks again.
 func TestRunbookDenyDoesNotExecute(t *testing.T) {
 	f := newRbkFixture(t)
@@ -399,7 +400,7 @@ func TestRunbookDenyDoesNotExecute(t *testing.T) {
 	}
 }
 
-// Criterion 1, enforced in the executor as well as by the validator: a ddl
+// Enforced in the executor as well as by the validator: a ddl
 // row that reaches execution without an Accept is refused.
 func TestRunbookDDLNeverRunsWithoutAccept(t *testing.T) {
 	f := newRbkFixture(t)
@@ -428,7 +429,7 @@ func oneQuery(name, sql string, extra string) (string, map[string]string) {
 		{"id": "end", "type": "pause", "message": "end"}]}`, map[string]string{"q": sql}
 }
 
-// Criterion 2: a query cannot write; PostgreSQL refuses it in the read-only
+// A query cannot write; PostgreSQL refuses it in the read-only
 // transaction.
 func TestRunbookQueryIsReadOnly(t *testing.T) {
 	f := newRbkFixture(t)
@@ -473,7 +474,7 @@ func TestRunbookRefusesTransactionControlAndCopy(t *testing.T) {
 	}
 }
 
-// Criterion 3: a statement past its timeout is cancelled by the database.
+// A statement past its timeout is cancelled by the database.
 func TestRunbookStatementTimeout(t *testing.T) {
 	f := newRbkFixture(t)
 	rb, sql := oneQuery("slow", `SELECT 1 AS n FROM pg_sleep(5)`, `, "timeout": "1s"`)
@@ -490,7 +491,7 @@ func TestRunbookStatementTimeout(t *testing.T) {
 	}
 }
 
-// Criterion 4: values reach SQL only as bind parameters — a timestamp, a
+// Values reach SQL only as bind parameters — a timestamp, a
 // list and a text that looks like SQL — and the text sent carries $n only.
 func TestRunbookBindParameters(t *testing.T) {
 	f := newRbkFixture(t)
@@ -563,7 +564,7 @@ func TestRunbookWaitRecordsNextCheck(t *testing.T) {
 	}
 }
 
-// Criterion 5: a restart leaves an executing step interrupted and its run
+// A restart leaves an executing step interrupted and its run
 // paused; nothing reruns on its own; Retry reruns it and Skip skips it. A run
 // another task is driving is left alone.
 func TestRunbookRestartSweep(t *testing.T) {
@@ -639,7 +640,7 @@ const rbkEditRunbook = `{"format": 1, "runbook": "edit", "steps": [
   {"id": "stop", "type": "pause", "message": "edit now"},
   {"id": "two", "type": "query", "returns": {"n": "integer"}}]}`
 
-// Criterion 6: an edit at a pause takes effect for the steps to come and is
+// An edit at a pause takes effect for the steps to come and is
 // recorded as a revision; an edit to a step that has run is refused.
 func TestRunbookEditAtAPause(t *testing.T) {
 	f := newRbkFixture(t)
@@ -691,7 +692,7 @@ func TestRunbookEditAtAPause(t *testing.T) {
 	}
 }
 
-// Criterion 7: each step runs under its person's capability, read when it
+// Each step runs under its person's capability, read when it
 // runs. A refusal fails the step and pauses the run.
 func TestRunbookCapabilityIsCheckedWhenTheStepRuns(t *testing.T) {
 	f := newRbkFixture(t)
@@ -731,7 +732,7 @@ func TestRunbookCapabilityIsCheckedWhenTheStepRuns(t *testing.T) {
 	}
 }
 
-// Criterion 9: nothing is exported before a release, and the released result
+// Nothing is exported before a release, and the released result
 // carries every step's record.
 func TestRunbookReleaseThenExport(t *testing.T) {
 	f := newRbkFixture(t)
@@ -778,7 +779,7 @@ func TestRunbookReleaseThenExport(t *testing.T) {
 	}
 }
 
-// Criterion 10, the executor's half: abort cancels the running statement and
+// The executor's half: abort cancels the running statement and
 // records the rest skipped.
 func TestRunbookAbortCancelsTheRunningStatement(t *testing.T) {
 	f := newRbkFixture(t)
@@ -1090,6 +1091,34 @@ func TestRunbookOneDriverPerRun(t *testing.T) {
 	}
 	f.drive(key)
 	f.expect(key, runbook.RunPaused, "stop", runbook.StepAwaitingInput)
+}
+
+// One driver takes the run's lock afresh for every step, so each step must
+// hand it back before the next asks for it: a driver that only closed its
+// connection left the lock to the server's backend, which releases it when it
+// exits, after the close has returned, and the next step's try could find it
+// still held and stop driving with the run half done. A run of many quick
+// steps is driven to its end by one DriveRun, and leaves its lock free.
+func TestRunbookDriverReleasesTheLockBetweenSteps(t *testing.T) {
+	f := newRbkFixture(t)
+	const n = 60
+	var steps []string
+	sql := map[string]string{}
+	for i := range n {
+		id := fmt.Sprintf("s%02d", i)
+		steps = append(steps, `{"id": "`+id+`", "type": "query", "returns": {"n": "integer"}}`)
+		sql[id] = fmt.Sprintf(`SELECT %d AS n`, i)
+	}
+	steps = append(steps, `{"id": "end", "type": "pause", "message": "end"}`)
+	f.write("many", `{"format": 1, "runbook": "many", "steps": [`+strings.Join(steps, ",\n")+`]}`, sql)
+	key := f.start(rbkKE, "many", nil)
+	f.drive(key)
+	f.expect(key, runbook.RunPaused, "end", runbook.StepAwaitingInput)
+	if held := f.count(`SELECT count(*) FROM pg_locks WHERE locktype = 'advisory'
+		AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+		AND classid = $1 AND objid = $2 AND objsubid = 2`, runbookLockClass, key); held != 0 {
+		t.Fatalf("the run's lock is still held by %d session(s) after the driver returned", held)
+	}
 }
 
 // The two tables migrate from jets_schema.json, and migrate again over

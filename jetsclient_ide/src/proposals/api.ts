@@ -39,6 +39,29 @@ export interface ProposalRow {
   /** RFC3339, or "" when nobody has decided it yet. */
   lastDecisionAt: string;
   transitions: string[];
+  /**
+   * The client and file object type of the incident an incident trigger
+   * names, as the Incidents list reads them, "" for a proposal an authoring
+   * run produced, which no session registers. `objectType` is the object type
+   * of the incident's file, read from its staging record by file key, and not
+   * the domain key its input is registered under.
+   */
+  client: string;
+  objectType: string;
+}
+
+/** One page of the staging list: which rows, and the IDE's client filter. */
+export interface ProposalPage {
+  limit: number;
+  offset: number;
+  /** "" for every client. */
+  client: string;
+}
+
+export interface ProposalList {
+  proposals: ProposalRow[];
+  /** How many proposals the filters keep, across every page. */
+  total: number;
 }
 
 /** Mirrors audit.Proposal, in the subset the Go read path carries. */
@@ -130,12 +153,14 @@ export class StateConflictError extends ApiError {
 export class ProposalsApi {
   constructor(private readonly api: ApiClient) {}
 
-  async list(states: string[] = []): Promise<ProposalRow[]> {
-    const body = await this.api.agentic<{ proposals?: ProposalRow[] }>({
+  async list(states: string[] = [], page?: ProposalPage): Promise<ProposalList> {
+    const body = await this.api.agentic<{ proposals?: ProposalRow[]; total?: number }>({
       action: "list_proposals",
       states,
+      ...page,
     });
-    return body.proposals ?? [];
+    const proposals = body.proposals ?? [];
+    return { proposals, total: body.total ?? proposals.length };
   }
 
   async get(proposalId: string): Promise<ProposalView> {
@@ -179,6 +204,31 @@ export class ProposalsApi {
 
 /** The capability the server requires for every action on this endpoint. */
 export const AGENT_SUPERVISION = "agent_supervision";
+
+/**
+ * The trigger of a proposal an incident prompted rather than an agent run:
+ * `audit.TriggerIncident` in `jets/agentic/audit/proposal.go`. Its
+ * `triggerRef` is the incident's id, not a run's.
+ */
+export const TRIGGER_INCIDENT = "incident";
+
+/**
+ * Whether a proposal was prompted by an incident, so that no run produced it.
+ *
+ * The same test as `audit.Proposal.DecidedWithoutRun` on the Go side: only the
+ * incident trigger is runless, and every other trigger names a run. It decides
+ * only what is *shown* — the trigger as an incident linked to its page, and no
+ * run transcript to read — never what may be decided, which still arrives with
+ * the proposal.
+ */
+export function isIncidentTrigger(trigger: string): boolean {
+  return trigger === TRIGGER_INCIDENT;
+}
+
+/** The Incidents screen's page for one incident. */
+export function incidentPath(incidentId: string): string {
+  return `/incidents/${encodeURIComponent(incidentId)}`;
+}
 
 /**
  * A state's label for a button.

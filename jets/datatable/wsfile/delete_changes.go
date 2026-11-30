@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 
@@ -35,8 +36,9 @@ var stashOmits = []string{".git", ".github", ".gitignore", "lookup.db", "workspa
 // addedSinceStash says whether fileName was added to the workspace after the
 // stash was taken: the workspace has a stash, the stash holds no copy of the
 // file, and the name is not one the stash leaves out on purpose. A workspace
-// with no stash at all (a workstation, where dev mode takes none) has every file
-// absent from it, so it answers false there and the revert is refused as before.
+// with no stash at all has every file absent from it, so it answers false there
+// and the revert is refused. (A workstation in dev mode had none until
+// 2026-11-27, when its start began taking one, RefreshStash.)
 func addedSinceStash(workspaceName, fileName string) (bool, error) {
 	stashRoot := filepath.Join(StashDir(), workspaceName)
 	if info, err := os.Stat(stashRoot); err != nil || !info.IsDir() {
@@ -92,6 +94,7 @@ func DeleteFileChange(dbpool *pgxpool.Pool, workspaceName, fileName string) erro
 				return fmt.Errorf("cannot revert %s, the change is kept: while deleting the file: %w", fileName, err)
 			}
 			log.Printf("Reverted %s: added since the stash was taken, deleted", fileName)
+			removeAddedFolders(workspaceName, fileName)
 		} else if err := restoreFileFromStash(workspaceName, fileName, destination); err != nil {
 			log.Printf("Not reverting %s: %v", fileName, err)
 			return fmt.Errorf("cannot revert %s, the change is kept: %w", fileName, err)
@@ -157,7 +160,12 @@ func restoreFileFromStash(workspaceName, fileName, destination string) error {
 // Delete all files overrides from database for workspaceName.
 // if restaureFromStash is true then, replace the local file with the stash content
 // if keepWorkspaceAndLookupDb is true, then don't remove files 'workspace.db', 'lookup.db', 'workspace.tgz', 'reports.tgz' from the overrides
-func DeleteAllFileChanges(dbpool *pgxpool.Pool, workspaceName string, restaureFromStash, keepWorkspaceAndLookupDb bool) error {
+//
+// keepFiles are further rows kept, by file name: the overrides a commit left
+// out (2026-11-27), which stay overrides of this installation. Only the
+// rows are kept; with restaureFromStash the files are restored all the same, so
+// the commit passes none of them with it.
+func DeleteAllFileChanges(dbpool *pgxpool.Pool, workspaceName string, restaureFromStash, keepWorkspaceAndLookupDb bool, keepFiles ...string) error {
 	// Validate workspace name before using it to build filesystem paths (CWE-73)
 	workspaceName, err := utils.ValidateWorkspaceName(workspaceName)
 	if err != nil {
@@ -166,9 +174,13 @@ func DeleteAllFileChanges(dbpool *pgxpool.Pool, workspaceName string, restaureFr
 	log.Println("DeleteAllWorkspaceChanges: workspace_name", workspaceName)
 	stmt := `DELETE FROM jetsapi.workspace_changes WHERE workspace_name = $1`
 	args := []any{workspaceName}
+	kept := append([]string(nil), keepFiles...)
 	if keepWorkspaceAndLookupDb {
+		kept = append(kept, CompiledAssets...)
+	}
+	if len(kept) > 0 {
 		stmt += ` AND file_name <> ALL($2)`
-		args = append(args, CompiledAssets)
+		args = append(args, kept)
 	}
 	// Restore first, and keep the rows when the restore fails: deleting them
 	// while the files keep the edits would lose the edits (see DeleteFileChange).
@@ -227,6 +239,42 @@ func deleteAddedFiles(dbpool *pgxpool.Pool, workspaceName string) error {
 			return fmt.Errorf("while deleting %s, added since the stash was taken: %w", fileName, err)
 		}
 		log.Printf("Reverted %s: added since the stash was taken, deleted", fileName)
+		removeAddedFolders(workspaceName, fileName)
 	}
 	return nil
+}
+
+// removeAddedFolders removes the folders of fileName, innermost first, that
+// were added with it: each that the stash has no copy of and that is empty now
+// that the file is deleted. It stops at the first that the stash holds, that
+// holds anything else, or that cannot be removed, so it never removes a folder
+// the workspace was deployed with or one holding another file. A revert of a
+// file added in a new folder, such as a runbook's `runbooks/<name>/`, so
+// leaves the workspace as it was (2026-11-22); until then the empty folder
+// stayed, and the IDE's tree listed it.
+//
+// Best effort: a folder left behind is empty and harmless, so a failure here
+// is logged and does not fail the revert.
+func removeAddedFolders(workspaceName, fileName string) {
+	stashRoot := filepath.Join(StashDir(), workspaceName)
+	for dir := path.Dir(filepath.ToSlash(filepath.Clean(fileName))); dir != "." && dir != "/"; dir = path.Dir(dir) {
+		stashed, err := confinePath(stashRoot, dir)
+		if err != nil {
+			return
+		}
+		if _, err := os.Lstat(stashed); !errors.Is(err, os.ErrNotExist) {
+			return
+		}
+		_, folder, err := resolveWorkspacePath(workspaceName, dir)
+		if err != nil {
+			return
+		}
+		if err := os.Remove(folder); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				log.Printf("Not removing the folder %s added with %s: %v", dir, fileName, err)
+			}
+			return
+		}
+		log.Printf("Reverted %s: removed the folder %s, added with it and now empty", fileName, dir)
+	}
 }

@@ -3,7 +3,7 @@
 //
 // # What "over data a real pipeline wrote" means here, exactly
 //
-// Criterion 34 asks for two detectors emitting a persisted Anomaly over
+// The requirement is two detectors emitting a persisted Anomaly over
 // execution data a real pipeline wrote. Four of the five layers below are the
 // production ones and the fifth is not, and the difference is stated here
 // rather than left to be assumed:
@@ -11,12 +11,12 @@
 //   - The execution tables are installed from jets/jets_schema.json by the same
 //     jets/schema code `update_db -migrateDb` runs.
 //   - jetsapi.anomaly is installed by audit.InstallSchema, the same call
-//     update_db makes (jets/update_db/main.go:71).
+//     update_db makes (MigrateSystemTables, jets/migratedb/migrate.go).
 //   - The worker rows are written by ComputePipesContext.InsertPipelineExecutionStatus
-//     and UpdatePipelineExecutionStatus (jets/compute_pipes/actions_process_file.go:302,
-//     :320), called with the arguments ProcessFilesAndReportStatus passes them
-//     (:281) — so the columns every detector reads were produced by the code
-//     that produces them in production, rather than by SQL this file composed.
+//     and UpdatePipelineExecutionStatus (jets/compute_pipes/actions_process_file.go),
+//     called with the arguments ProcessFilesAndReportStatus passes them — so
+//     the columns every detector reads were produced by the code that
+//     produces them in production, rather than by SQL this file composed.
 //   - The configurations the confounder scan reads are JetStore's own shipped
 //     pipeline assets, jets/workspace_assets/pipes_config/*.pc.json, unmodified.
 //   - The run headers are composed here, because their writer is the apiserver
@@ -41,6 +41,7 @@ import (
 	"time"
 
 	"github.com/artisoft-io/jetstore/jets/compute_pipes"
+	"github.com/artisoft-io/jetstore/jets/dbtest"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -98,7 +99,7 @@ func workerRow(t *testing.T, pool *pgxpool.Pool, execKey int, client, process, s
 	}
 	if terminal != "" {
 		// The argument order is ProcessFilesAndReportStatus's own
-		// (actions_process_file.go:281): loaded, bad, size mb, files, rete
+		// (actions_process_file.go): loaded, bad, size mb, files, rete
 		// sessions, output.
 		if err := cpCtx.UpdatePipelineExecutionStatus(pool, key,
 			in, 0, 1, 1, 0, out, stepId, terminal, ""); err != nil {
@@ -505,7 +506,7 @@ func TestInsertAnomalyIfNewIsIdempotentAcrossRuns(t *testing.T) {
 	}
 }
 
-// Criterion 34, end to end: both detectors, over rows the worker's own writers
+// End to end: both detectors, over rows the worker's own writers
 // produced, each emitting an Anomaly that persists and reads back.
 func TestBothDetectorsEmitAPersistedAnomaly(t *testing.T) {
 	pool := testPool(t)
@@ -605,15 +606,11 @@ func TestBothDetectorsEmitAPersistedAnomaly(t *testing.T) {
 // failed on that relation and reported nothing at all — which is the failure
 // the sentence promises to prevent, arriving one table earlier.
 func TestReadExtentAnswersOnAnUnmigratedDatabase(t *testing.T) {
-	pool := testPool(t)
+	testPool(t)
 	ctx := context.Background()
 	// A database of its own rather than a schema trick, so nothing this test
 	// does can be seen by the rest of the suite.
-	name := "unmigrated_" + uniq(t)
-	if _, err := pool.Exec(ctx, "CREATE DATABASE "+name); err != nil {
-		t.Skipf("cannot create a database to simulate an unmigrated deployment: %v", err)
-	}
-	t.Cleanup(func() { pool.Exec(context.Background(), "DROP DATABASE IF EXISTS "+name) })
+	name := dbtest.CreateDatabase(t, "unmigrated_"+uniq(t))
 
 	cfg, err := pgxpool.ParseConfig(os.Getenv("JETS_TEST_DSN"))
 	if err != nil {

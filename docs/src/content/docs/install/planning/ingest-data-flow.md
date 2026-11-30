@@ -32,10 +32,12 @@ package `cdk/jetstore_one/lambdas/register_keys/registerkey`, and it hands each 
         │  per row:
         │  updateFileKeyComponentCase, InsertSourcePeriod(y,m,d)  -> source_period_key
         │  no file_key                                -> skipped
-        │  lookup jetsapi.source_config               -> table_name, is_part_files, domain_keys
+        │  lookup jetsapi.source_config               -> table_name, is_part_files, domain_keys,
+        │                                                exclude_file_names_json
         │  part-file gate (see below)
         │  upsert jetsapi.file_key_staging
-        │  no source_config, or no domain key         -> staged, skipped
+        │  no source_config, name excluded,
+        │  or no domain key                           -> staged, skipped
         │  reserveSessionId, RegisterSession          -> session_id
         │  INSERT jetsapi.input_registry              (one row per domain key)
         ▼
@@ -107,7 +109,8 @@ as a field, so the S3 layout carries the metadata:
 
 `vendor` is also stored as `org`. A missing `year`, `month` or `day` is 1970, 1 or 1. **A value that
 is present and not a number is logged and becomes 0**, because `strconv.Atoi` returns 0 with its
-error. Either way the file is not refused: it lands in an
+error; the 0 is kept because the readers of a key's date (`utils.FileKeyDate`) tell a bad date from a
+real one by it. Either way the file is not refused: it lands in an
 unexpected source period. `doFileKey` then sets `size` from the S3 event.
 
 **A site handler can run here.** `JETS_REGISTER_KEY_LAMBDA_ENTRY` can point the Lambda at a site main
@@ -125,10 +128,79 @@ later, inside `RegisterFileKeys`, so a hook that matches on any of the three mus
 the S3 event names when the bucket is versioned, and reads it as one `SchemaProviderSpec` or a list
 of them. `RegisterSchemaEvent` (`jets/datatable/pipeline_execution.go`) sends a
 `pipeline_coordinator_map` event to its own path; any other becomes one row with `year`, `month` and
-`day` from its `file_date` (1970-01-01 when it has none or it does not parse), the event itself as
-`schema_provider_json`, and `request_id` from the event or its `${REQUEST_ID}` env entry. The action
-is marked `IsSchemaEvent`. **A schema event that registers nothing is an error**, naming the reason,
+`day` from its `file_date`, the event itself as `schema_provider_json`, and `request_id` from the event or its `${REQUEST_ID}` env entry. The action
+is marked `IsSchemaEvent`. **An event with no `file_date`, or one that does not parse, takes the date
+its `file_key` carries** as `year=`, `month=` and `day=` components (`utils.FileKeyDate`; month and day
+default to 1), and 1970-01-01 only when the key carries no valid date either; a `file_date` that does
+not parse is logged with its value. Until release 4.1.25 such an event registered under 1970-01-01
+whatever its key carried. **A schema event that registers nothing is an error**, naming the reason,
 where a file-key row that registers nothing is not.
+
+**A `pipeline_coordinator_map` event** registers each of its `coordinated_pipes_map` steps as a schema
+event and starts its `post_map_event` once **every run the steps started has finished**: the runs
+whose main input's `schema_provider_json` carries the map's `request_id`
+(`startPostMapWhenDone`, `jets/datatable/pipeline_coordinator.go`). A step starts one run per
+automated pipeline configuration on each of its source's domain keys, so two runs, or none; the map
+waits for all of them, and a map whose steps start no run starts its post map event when its
+registration ends. The map row is `registering` until its last step is registered, then
+`in_progress`, with `nbr_tasks` the number of runs started, then `completed` when its post map event
+starts; a run that fails fails the map and the post map event does not start.
+**The post map event starts once**, by the call that changes the map from `in_progress` to
+`completed` (`claimPostMapStart`), however many runs finish at once, and a run of the map that
+finishes later, such as a rerun on one of its inputs, starts nothing. A map with no `post_map_event`
+is `completed` all the same. Until release 4.1.26 the post map event was started by the call that
+took the map's lock, and the lock goes with that call's session, so deleting that session while
+another session's item kept the map row let a rerun start it a second time; and a run completing
+while a sibling's failure was written but not yet recorded on the map started it despite the
+failure. **The failure is announced once**, by the call that changes the map to `failed`
+(`failPipelineCoordinatorMap`), however many runs fail, at once or later; a `completed` map is not
+failed, so a run that fails after the post map event started announces nothing. The notice carries
+the failed run's file key and error, with the notification overrides of the map's `post_map_event`,
+or, for a map with none, those of what failed the map (the failed run's schema provider, or the step
+that failed to register), and the deployment's templates and routing where those name none. For a
+map with no `post_map_event` whose failure is a run that ended `failed`, the map sends nothing more:
+that run's own failure notice has gone to the same place with the same overrides. A step that
+failed to register sends no failure notice of its own, so the map announces it. Until
+release 4.1.26 a map with no `post_map_event` announced no failure, and the failure was announced by
+the call that took the map's lock, so deleting that call's session while another run of the map was still
+running let that run's failure announce it a second time. Until release 4.1.25 the post map event started
+when the number of finished runs reached the number of steps, so a step with two runs started it
+early and a step with none left it waiting for ever.
+
+**A run of the map has finished when its status update has recorded it**, as its
+`pipeline_coordinator_map_items` row, which the status update writes after registering the run's
+outputs. A run that registers its `db_table` with its own schema provider (`${REGISTER_DB_TABLE}`)
+starts, on that registration, a chained run of the same map, so the map waits for the chained run
+too. Until release 4.1.25 a run counted as finished once its status was written, before its outputs
+were registered, so when it was the map's last run, or a sibling finished in between, the post map
+event started before the chained run existed.
+
+**A map's rows go with the last of its sessions.** Its item rows go with their runs' sessions. The
+map's lock, taken once where the post map event starts or the failure is announced, goes with the
+session that took it. The map row, and a lock taken by the map's registration (`register_map`, a map
+whose steps started no run) or by a step that failed to register (`register_step_N`), go when the
+deletion of a session the map touched leaves nothing of it: no item, no live registration naming the
+map's `request_id`, and no pending or submitted run of the map (`finishedRequestsStmt`,
+`jets/sessionpurge/coordinator.go`). A map still `registering` is kept. Until release 4.1.26 the map
+row went with its last item, so deleting the session of the only run that had finished deleted it
+while another run of the map was still running, and when that run finished the post map event never
+started. Until release 4.1.25 the lock and the map row of a map that recorded no item were never
+deleted.
+
+**A map no session refers to goes after `RETENTION_DAYS`.** A map whose first step fails to
+register, having registered nothing, or whose registration stops before its first step, is never
+touched by a session. The purge deletes such a map, and its lock, once it was registered more than
+`RETENTION_DAYS` ago (the map's `created_at`), whatever its status, and deletes at any age a lock
+whose map row is gone; it never deletes one with an item, a live registration or a run still pending
+or submitted (`PurgeUnreferencedRequests`, `jets/sessionpurge/coordinator.go`). A map registered
+before release 4.1.26 counts its age from the database's migration.
+
+**A `request_id` names one map, and cannot be reused while its map row is there.** The map row is
+keyed on it, so a second `pipeline_coordinator_map` event with the same `request_id` is refused before
+anything is written, with an error naming the `request_id`, the existing map's status and when it was
+registered (`ProcessCoordinatorMapRegisterSchemaEvent`). The row is there while anything of the map is
+left, as the two paragraphs above describe, and for a map nothing refers to any more, up to
+`RETENTION_DAYS` after its registration; give every map event a new `request_id`.
 
 **4 — Every row is read before any is written.** `RegisterFileKeys`
 (`jets/datatable/register_file_key_action.go`) first passes every row of the request through
@@ -153,10 +225,32 @@ a file is accepted and nothing runs**. The file is still staged in step 7, so it
 files that arrived, but no session is reserved and no `input_registry` row is written. Domain keys a
 `source_config` names twice are registered once (`uniqueDomainKeys`).
 
+The same query reads `exclude_file_names_json`, a JSON array of substrings such as `["_trailer"]`. A
+file whose **name**, the last segment of its key, contains one of them, case-sensitive, is excluded:
+it is staged in step 7 and goes no further, skipped as `excluded_file_key`. This is how a source keeps
+a trailer or control file sent beside its data files from registering as a delivery. A folder of the
+key never excludes it, and `NULL` or `[]` excludes nothing. The column is read through `to_jsonb` of
+the row, so registration also runs against a database not yet migrated to it; a stored value that is
+not an array of strings is logged as a warning and excludes nothing. It is checked on every path that
+registers: an S3 event, a schema event (whose `RegisterSchemaEvent` then fails, naming the reason, as
+it does whenever its one row registers nothing), and the `register_keys` and `sync_file_keys` actions
+of the apiserver. A loader started from the UI starts from a file's `input_registry` row, which an
+excluded file does not have. It is unrelated to `${JETS_IGNORE_FILE}`, which prunes a run's input
+folder listing at sharding and registers nothing.
+
+The *Source Configuration* screen sets it (the *Files not to register (json)* field), and so can SQL,
+for a source configured by a workspace's initialisation scripts, which need not name the column:
+
+```sql
+UPDATE jetsapi.source_config SET exclude_file_names_json = '["_trailer"]'
+ WHERE client = 'ACME' AND org = 'SomeVendor' AND object_type = 'claims';
+```
+
 **6 — The part-file gate.** When `source_config.is_part_files = 1`, a data source is a *folder* of
 parts rather than one file. The gate reads the S3 object's `size`, never a schema event's `file_size`:
 
-- an object larger than 1 byte is **skipped**: parts are not registered one by one;
+- an object larger than 1 byte is **skipped**: parts are not registered one by one, excluded or not;
+- an excluded object of 1 byte or less is not taken for the sentinel: it is staged under its own key;
 - otherwise it is the sentinel. If `JETS_SENTINEL_FILE_NAME` is set and the key does not end with it,
   the row is skipped too, **except for a schema event**, which names a folder rather than an object;
 - on the sentinel, the file name is stripped so `file_key` becomes the **folder**, and the folder is
@@ -171,8 +265,8 @@ the file had that size.
 **7 — Staging.** The row is upserted into `jetsapi.file_key_staging`, which is unique on `file_key`:
 a file registered again updates its row. A row missing a required column is skipped (`skipMissingColumn`);
 `file_size` defaults to 0. This is the second point where a file is accepted and nothing runs. A row
-whose `source_config` was missing, or names no domain key other than `jets:hashing_override`, stops
-here.
+whose `source_config` was missing, whose name its `source_config` excludes, or whose `source_config`
+names no domain key other than `jets:hashing_override`, stops here.
 
 **8 — Session.** `reserveSessionId` inserts into `jetsapi.session_reservation`, starting from the
 current time in milliseconds and retrying with the next value up to 1000 times, so session ids are
@@ -187,7 +281,17 @@ the file again should do; a re-delivery of one write is stopped at step 2.
 
 `RegisterFileKeys` returns `registered`, the number of rows that registered input, and `skipped` (up
 to 100 rows, each with its reason) with `skipped_count`. A request in which nothing registered is
-still a success, because a request of many keys skips some by design.
+still a success, because a request of many keys skips some by design. The reasons:
+
+| Reason | The row | Staged |
+|---|---|---|
+| `no_file_key` | names no file | no |
+| `part_file` | is a part of a multi-part source; its sentinel registers the folder | no |
+| `sentinel_name_mismatch` | is not the sentinel `JETS_SENTINEL_FILE_NAME` names | no |
+| `missing_column` | lacks a `file_key_staging` column | no |
+| `no_source_config` | has no `source_config` for its client, org and object type | yes |
+| `excluded_file_key` | has a name its `source_config`'s `exclude_file_names_json` excludes | yes |
+| `no_domain_keys` | has a `source_config` with no domain key to register | yes |
 
 **10 — Which pipelines are ready.** `StartPipelinesForInputRegistryV2` finds `process_input` rows
 matching the registry row on client, org, object_type, table_name and source_type, then the pipeline
@@ -201,8 +305,11 @@ silently, for its other inputs.
 
 **12 — State machine selection is data, not configuration.** The post-processing hook in `InsertRows`
 reads `state_machine_name` from `jetsapi.process_config` for the process. `cpipesSM`,
-`cpipesNativeSM` and `reportsSM` are the three values `startStateMachine` accepts; anything else is
-an error. **Whether a pipeline runs native or not is a property of the process row in the database**,
+`cpipesNativeSM` and `reportsSM` are the three values `startStateMachine` accepts. **Any other value
+refuses the start before its row is written** (`checkStateMachineName`), with an error naming the
+process and the value. That includes `serverSM`, `serverv2SM` and `loaderSM`, removed in release 3.1.0,
+which a process row of an older workspace may still name. Until release 4.1.26 such a start inserted
+the row and then failed, leaving a `submitted` run that nothing ran until it timed out. **Whether a pipeline runs native or not is a property of the process row in the database**,
 not of `DEPLOY_CPIPES_NATIVE` — that variable only decides whether the native state machine and its
 Lambda are *deployed*.
 

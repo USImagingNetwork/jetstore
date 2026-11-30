@@ -1,6 +1,6 @@
 ---
 title: "Values and operators"
-description: "What the rule engine computes for sums, doubles, text and its characters, substrings, regular expressions, arithmetic, comparisons, ties, lookups and text read as a bool."
+description: "What the rule engine computes for dates read from text, date casts, sums, doubles, text and its characters, substrings, regular expressions, arithmetic, comparisons, ties, lookups and text read as a bool."
 kind: reference
 sidebar:
   order: 2
@@ -11,6 +11,107 @@ settled on 2026-10-22, when the C++ and Go engines were compared value by value 
 decided (see [The retired Go engine](/docs/developer/engine/rule-engine/go-engine/)); what the Go engine did is kept as history, and a Go file
 it names is at the tag `go-engine-final`. The list of operators is the generated
 [JetRules operators](/docs/developer/reference/generated/jetrules-operators/) page.
+
+## Dates read from text — 2026-11-28
+
+Both engines read a date or a datetime from text by one rule. The Go side is `rdf.ParseDate` and
+`rdf.ParseDatetime` (`jets/jetrules/rdf/datetime_parser.go`): compute pipes use them for a session's
+input values, the `validate_date` cleansing function, `format_date` and a typed file read. The C++
+side is `rdf::parse_date` and `rdf::parse_datetime` (`jets/rdf/rdf_date_time.cc`): the rule engine
+uses them for a rule's date literals, lookup values, the text of `age_in_months_as_of` and
+`cast_to`. Text that is not a date is an error in Go and not-a-date in C++.
+
+| Form | Example | Notes |
+|---|---|---|
+| `YYYY-MM-DD`, `YYYY/MM/DD`, `YYYYMMDD` | `2025-03-07`, `20250307` | an all-digit value is a date only with eight digits |
+| `MM-DD-YYYY`, `MM/DD/YYYY` | `03/07/2025`, `3/7/2025` | the month first |
+| `YYYY-MON-DD`, `YYYYMONDD` | `2025-MAR-07` | a month's three-letter name, in any case |
+| `DD-MON-YYYY`, `DDMONYYYY` | `07-MAR-2025`, `7-Mar-2025`, `07MAR2025` | the day first when the month is named; since 2026-11-28 |
+
+- **The year is 1400 to 9999 and the day is one its month has**, leap years included: February 29
+  only in a leap year, April 31 never. There is no two-digit year: `03/07/25` is not a date.
+- **The match is not anchored**, by design, so a date written in a datetime format reads as its
+  date (`2025-03-07 23:30:00-05:00` is 2025-03-07, the day written, whatever the offset), and text
+  around it is ignored (`D20020324-01` is 2002-03-24). Go's `rdf.ParseDateStrict` is the anchored
+  form.
+- **A datetime's time follows a `T` or a space**, optionally, after the date (`20170101T000000,150`,
+  `2017-01-01T12:34`, `2012-07-27 23:37:18`), then an offset (`+01:23`, ` -01:23`, `-01`) that is
+  subtracted to give UTC. Digits after the date with no `T` or space are not a time.
+- **The time is one a day has**, as it is written, before the offset moves it: hour 0 to 23,
+  minute and second 0 to 59, and an offset of at most 23 hours and 59 minutes. There is no leap
+  second (`:60`) and no `24:00`. An offset may still move the time into another day
+  (`2025-03-07 23:30:00-05:00` is 2025-03-08T04:30:00 UTC). Since 2026-11-28, see below.
+- **A month's name first is not a form.** `MAR-07-2025` matches its digits only, `07-20-25`, whose
+  year 25 is refused.
+
+What changed on 2026-11-28, in Go and C++ together (`TestParseDateRules` and
+`TestParseDatetimeRules` in `datetime_parser_test.go`, `RdfAstTest.DateRules` and
+`RdfAstTest.DatetimeRules` in `jets/rdf/rdf_ast_test.cc`, with the same rows):
+
+| Text | Was | Now |
+|---|---|---|
+| an impossible day: `2025-02-30`, `02/29/2025`, `2025-04-31` | Go: a day of the next month (2025-03-02, 2025-03-01, 2025-05-01), as `time.Date` normalises one; C++: not a date | not a date in either |
+| a year below 1400: `03/07/25`, `0025-01-20`, `1-2025-03-07` | Go: the year 25 (0025-03-07, 0025-01-20, 0025-01-20); C++: not a date | not a date in either |
+| `DD-MON-YYYY`: `07-MAR-2025`, `07MAR2025` | not a date in either: the first token was read as the month | the date |
+| `MON-DD-YYYY`: `MAR-07-2025` | Go: 0025-07-20; C++: not a date | not a date in either |
+| digits after a date with no `T` or space, read as a datetime: `20250301-20250331`, `D20020324-01`, `03/07/20251`, `2017-01-01-12.34.56` | a time from those digits: 20:25:03.31, 01:00, 01:00, 12:34:56 | midnight |
+| a time a day does not have, read as a datetime: `2025-03-07 25:00`, `2025-03-07 10:75`, `2025-03-07 10:30:75`, `2025-03-07 23:59:60`, an offset `+01:75` | in both, the time normalised into the next hour or day: 2025-03-08T01:00, 11:15, 10:31:15, 2025-03-08T00:00, the offset as 2:15 | not a datetime in either |
+
+**What a deployment sees.** Text that read as a wrong date in Go is now refused, as text that is
+not a date always was: `validate_date` gives its default, `format_date` writes an empty part of its
+key and is not an error (see [Key pre-processing functions](/docs/developer/compute-pipes/notes/key-preprocessing-functions/)),
+a session's input value fails its cast, and a typed file read fails.
+A `DD-MON-YYYY` value reads where it was refused. A value read as a datetime keeps only its date
+when what followed the date was not a time. A value whose time a day does not have is refused as a
+datetime, in both engines, where it read as a later time; as a date it still reads as its date.
+
+## `cast_to` and `to_type_of`, and the operators that take a date — 2026-11-28
+
+**`cast_to` and `to_type_of` are operators again**, in the compiler (`operators.txt`) and the engine
+(`ToTypeOfVisitor`, `jets/rete/expr_op_others.h`). They were registered until 2022, when the binary
+operators became visitors of values and their struct was not ported.
+
+| Form | The type |
+|---|---|
+| `(?v cast_to "date")` | a type name: `date`, `datetime`, `text`, `int`, `uint`, `long`, `ulong`, `double`, `resource` (`bool` is `int`) |
+| `(?v cast_to 9)` | a type's number, `rdf_literal_date_t` here |
+| `(?v to_type_of ex:some_date)` | the type the workspace declares for a data property |
+
+- A datetime becomes its date, text becomes a date or a datetime as the rule above reads it, a date
+  becomes a datetime at midnight, numbers convert to one another, and a number, a date, a
+  datetime or a resource converts to text.
+- **What does not convert is null**, in a session's rule as with no row: text that is not a date or
+  a number, a number out of the type's range, a conversion with no case (a number to a date), and a
+  type that is not a type. The rows are `CastToADate.ToTypeOfVisitor` in `expr_op_test.cc`.
+- **Text to `uint` or `ulong` is null when the number is negative** (`"-1"`), as a negative int is;
+  `"-0"` is 0. Until 2026-11-28 `uint` read the text as a signed 32-bit number, so `"-1"` was a
+  `uint` holding 4294967295 and a `uint` above 2147483647 was null, and `ulong` took `"-1"` as
+  18446744073709551615. The rows are `CastToAnUnsigned.ToTypeOfVisitor`.
+- **A lookup's integer column gives a literal of the type it is declared, and null for a value
+  out of that type's range**, as a cast does: a `uint` column a `uint`, a negative value in a `uint`
+  or `ulong` column null, and a value outside the 32-bit range of an `int`, `bool` or `uint` column null.
+  Until 2026-11-28 a `uint` column gave an `int`, an `int`, `bool` or `uint` column kept the low 32
+  bits of a larger value, and a negative value in a `ulong` column failed the lookup, and with it
+  the session's rules. The retired Go engine had no `uint` or `ulong` lookup column: a row served
+  from one failed on the unknown type (`lookup_table_sqlite3.go` at `go-engine-final`), so there
+  was no Go behaviour for these columns to agree with.
+  The rows are `LookupSqlHelperIntegerColumns` in `lookup_sql_helper_test.cc`.
+- **`to_type_of` is null when the engine has no workspace metadata** to read the property's type
+  from (its lookup helper did not initialise): it dereferenced a null pointer until 2026-11-28.
+  The rows are `LookupSqlHelperNotInitialized.TypeOfIsNoType` in `lookup_sql_helper_test.cc`,
+  which `jets_test` builds again since that day. It was left out of the build from 2023-06-09, so
+  its test of `to_type_of` of a property, written with the operator, had never run, and its two
+  lookup tests had failed unseen since every lookup row gained `jets:row_id` (2026-10-11).
+
+**`to_timestamp`, `month_period_of`, `week_period_of` and `day_period_of` of anything but a date
+are null**, in a session's rule as with no row, as `age_as_of` and `to_text` are since 2026-11-27.
+They threw in a session's rule, which failed the session. A datetime is still not taken as its date:
+`(?dt cast_to "date")` gives the date. The rows are in `DatePeriods.NotADateIsNull`.
+
+**A number minus a date or a datetime is null.** An integer minus a datetime moved the datetime
+back (`1 - dt` was `dt - 1`), while an integer minus a date and a double minus either were already
+null. A date or a datetime minus a number, and a date minus a date, compute as they did. The rows
+are `ArithmeticTypes.ANumberMinusADateIsNull`.
 
 ## Text positions and lengths count characters — 2026-11-14
 
@@ -312,9 +413,59 @@ pass for a case that fails a session, and every row of the cases above calls it 
 overloads that only gave null are gone. A grid of those operators over 33 operand values, each pair
 with a row, counts **3,641 cells that threw from a type mismatch and none now** (2026-10-24; 1,650
 in an earlier grid of 44 values over `+ - * /`, `lookup` and `multi_lookup`, 2026-10-23).
-**Other operators' catch-alls still throw in a session's rule**: `age_as_of` and
+~~**Other operators' catch-alls still throw in a session's rule**: `age_as_of` and
 `age_in_months_as_of` on anything but their dates, and `to_text` of a blank node, among those the
-grid counts. They are not arithmetic, and the change of 2026-10-24 did not name them.
+grid counts. They are not arithmetic, and the change of 2026-10-24 did not name them.~~ **Since
+2026-11-27 they are null too**, with a row or without: see *Undefined behaviour and the last
+throwing catch-alls* below.
+
+**Undefined behaviour and the last throwing catch-alls give null — 2026-11-27.** Six operations
+either were undefined behaviour in C++, so their result was whatever the compiler made of it, or
+threw and failed the session. Each now gives null, as the operations above do, so a rule's
+consequent sees no value. Only a value at a limit, or an operand the operator does not take,
+computes anything different; every other value computes as it did. The rows are in
+`expr_op_test.cc`:
+
+| Operation | Was | Rows |
+|---|---|---|
+| `+ - *` on two signed integers whose result does not fit the left operand's type (`int32` or `int64`): `INT32_MAX + 1`, `INT32_MIN - 1`, `65536 * 65536`, the minimum times -1, also through a mixed integer type | signed overflow, undefined behaviour; `INT32_MAX + 1` gave `INT32_MIN` on x86-64 | `ArithmeticTypes.SignedOverflowIsNull` |
+| `abs` of the minimum `int32` or `int64` | undefined behaviour; gave the minimum back | `ArithmeticTypes.AbsOfTheMinimumIntegerIsNull` |
+| a date or a datetime plus or minus a double that is NaN, an infinity or too large for a day count (1e300, 5e9) | the double was converted to an `int` by undefined behaviour | `ArithmeticTypes.DateArithmeticOutOfRangeIsNull` |
+| a date or a datetime plus or minus an integer whose day count does not fit an `int`, or that is the minimum `int32` or `int64` under a minus | an `int64` or `uint64` count was cut to an `int` silently (2^32 days was 0), a `uint32` above `INT32_MAX` became negative, and minus the minimum negated it by undefined behaviour | `ArithmeticTypes.DateArithmeticOutOfRangeIsNull` |
+| a date or a datetime plus or minus days that land outside 1400-01-01 to 9999-12-31, the dates the engine holds | a date boost could not print or compare reliably | `ArithmeticTypes.DateArithmeticOutOfRangeIsNull` |
+| `age_as_of` and `age_in_months_as_of` of anything but their dates (and, for `age_in_months_as_of`, text that does not read as a date), and `to_text` of a blank node | threw in a session's rule; text that is not a date threw with no row too | `ArithmeticTypes.AgeAndToTextOfWhatTheyDoNotTakeIsNull` |
+
+- ~~**Unsigned integers still wrap**, modulo 2^32 or 2^64: `uint32 5 - 7` is 4294967294, as it was.
+  That is defined in C++ and is not changed here.~~ **Unsigned overflow is null too**, since the
+  second change below.
+- **A double day count is still truncated toward zero** (`date + 2.9` is two days on), and a
+  datetime keeps its time of day. ~~A date or a datetime *minus* a double is still not an
+  operation, and null, as it was; *plus* a negative double moves back.~~ **A date or a datetime
+  minus a double moves back**, since the second change below.
+- The helpers are `integer_sum`, `integer_difference`, `integer_product`, `integer_abs`,
+  `date_plus_days` and `datetime_plus_days` in `expr_op_arithmetics.h`; the age operators are in
+  `expr_op_others.h`.
+
+**Unsigned overflow, a date minus a double, and the date periods — a second change of
+2026-11-27.** Four gaps left by the change above. The rows are in `expr_op_test.cc`:
+
+| Operation | Was | Now | Rows |
+|---|---|---|---|
+| `+ - *` on two unsigned integers (`uint32` or `uint64`) whose result does not fit the left operand's type, also through a mixed integer type: `uint32 5 - 7`, `uint64` max `+ 1`, `uint32 65536 * 65536` | wrapped modulo 2^32 or 2^64: 4294967294, 0, 0 | null, as signed overflow is, so an integer result is the exact value or null whatever its signedness | `ArithmeticTypes.UnsignedOverflowIsNull` |
+| a date or a datetime minus a double | not an operation: null | moves back by the double truncated toward zero, exactly as plus the negated double moves it, a date staying a date and a datetime keeping its time of day; `date - 2.9` is two days back. The limits of plus apply (a NaN, an infinity, a count too large, a date outside 1400-01-01 to 9999-12-31: null). A double minus a date is still null | `ArithmeticTypes.DateMinusADouble` |
+| `day_period_of` | the unix time of the date divided by **84400**, a typing slip for 86400, plus one: it ran ahead of the platform by a day about every 42 days from 1970, skipping an integer each time; 2026-11-27 was 21277 | the unix time divided by 86400, plus one, which is what the platform computes (`CalculatePeriod`, `jets/datatable/source_period.go`) for `source_period.day_period`, `session_registry.day_period` and `$DAY_PERIOD`; 2026-11-27 is 20785 | `DatePeriods.TheyMatchThePlatformsPeriods` |
+| `age_as_of`, `age_in_months_as_of`, `to_timestamp`, `month_period_of`, `week_period_of` and `day_period_of` of a date that is not a date (not-a-date, or an infinity), either operand | `age_as_of`, `age_in_months_as_of` and `month_period_of` threw `std::out_of_range` from boost, which failed the session; the others gave a meaningless number (`to_timestamp` 9223372036854) | null | `DatePeriods.NotADateIsNull` |
+
+- **The three periods are the platform's**, the division truncating toward zero in both
+  languages: `month_period_of` is `(year - 1970) * 12 + month`, `week_period_of` is
+  `unix time / 604800 + 1` and `day_period_of` is `unix time / 86400 + 1`, so 1970-01-01 is month
+  1, week 1 and day 1, and 1969-12-31 is month 0, week 1 and day 0. A rule may compare a date with
+  the session period of the same kind. The month and week periods did not change; the day period
+  changed for every date outside 1969-11-20 to 1970-02-12.
+- **`to_timestamp` and the three periods still take only a date.** ~~A datetime or text throws in
+  a session's rule and is null with no row, as before.~~ Anything but a date is null since
+  2026-11-28 (see *`cast_to` and `to_type_of`, and the operators that take a date* above); no
+  date-only operator takes a datetime as its date part (`age_as_of` gives null for one).
 
 **Ties in `min_of`, `max_of` and `sorted_head`, and Go's `min_head_of` and `max_head_of`.**
 Among equal values the first met used to win, and the graph's iteration order varies from run to

@@ -5,7 +5,7 @@
  * ## Three things this screen refuses to do
  *
  * **It does not show a locus without saying what the record cannot see.** Every
- * one of the nine loci has a *cannot see* column, and that column is the part of
+ * one of the loci has a *cannot see* column, and that column is the part of
  * the finding that does not survive a summary. A
  * screen that rendered `worker_failed` as a bare label would be handing an
  * operator a word that looks like a diagnosis. So the gloss and the blind spot
@@ -39,7 +39,7 @@
  * still zero the moment this ships and starts moving when a supervisor uses it.
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, useParams } from "react-router-dom";
 
 import { SessionExpiredError, type ApiClient } from "../api/client";
@@ -50,15 +50,23 @@ import {
   AGENT_PHI_ACCESS,
   AGENT_SUPERVISION,
   DeploymentNotMigratedError,
+  IncidentPurgedError,
   IncidentStateConflictError,
   IncidentsApi,
   LOCUS_GLOSS,
+  locusLabel,
+  processErrorsPath,
   RECLASSIFIED,
   vocabLabel,
   type Evidence,
   type HypothesisRow,
+  type IncidentCondition,
   type IncidentDetailResponse,
+  type IncidentSummaryText,
   type IncidentTransitionRow,
+  type MainInputSource,
+  type RunCodeCount,
+  type RunCondition,
 } from "./api";
 
 export function IncidentScreen({ api }: { api: ApiClient }) {
@@ -68,6 +76,7 @@ export function IncidentScreen({ api }: { api: ApiClient }) {
 
   const [detail, setDetail] = useState<IncidentDetailResponse | null>(null);
   const [notMigrated, setNotMigrated] = useState("");
+  const [purged, setPurged] = useState("");
   const [busy, setBusy] = useState(false);
   const [rationale, setRationale] = useState("");
   const [classification, setClassification] = useState("");
@@ -78,11 +87,14 @@ export function IncidentScreen({ api }: { api: ApiClient }) {
     if (incidentId === "" || !canSupervise) return;
     setBusy(true);
     setNotMigrated("");
+    setPurged("");
     try {
       setDetail(await incidents.get(incidentId));
     } catch (err) {
       if (err instanceof DeploymentNotMigratedError) {
         setNotMigrated(err.message);
+      } else if (err instanceof IncidentPurgedError) {
+        setPurged(err.message);
       } else if (!(err instanceof SessionExpiredError)) {
         setError(err instanceof Error ? err.message : String(err));
       }
@@ -165,6 +177,18 @@ export function IncidentScreen({ api }: { api: ApiClient }) {
     );
   }
 
+  if (purged !== "") {
+    return (
+      <div className="empty" role="status">
+        <p>Incident {incidentId} is no longer held.</p>
+        <p className="empty-sub">{purged}</p>
+        <p className="empty-sub">
+          <Link to="/incidents">Back to incidents</Link>
+        </p>
+      </div>
+    );
+  }
+
   if (!detail) {
     return (
       <div className="empty">
@@ -180,12 +204,18 @@ export function IncidentScreen({ api }: { api: ApiClient }) {
   const gloss = LOCUS_GLOSS[incident.locus];
   const namesAStep = incident.stepRef !== "";
   const namesARun = incident.runRef !== "";
+  const inputs = incident.inputs ?? [];
   const phiCapability = detail.phiCapability || AGENT_PHI_ACCESS;
   // Both default to empty rather than to a guess: a response from a server
   // predating the verdict control carries neither, and the screen is then read-only again
   // rather than offering buttons the server would refuse.
   const permitted = detail.permittedTransitions ?? [];
   const causes = detail.classifications ?? [];
+  // A per-record failure is read by its code and its counts, and its text on
+  // the session's Process Errors rows, which the screen links to rather than
+  // quoting: a message's tail can carry a record's values.
+  const perRecord = incident.locus === "per_record_failures_reported";
+  const codes = incident.codes ?? [];
 
   return (
     <>
@@ -205,11 +235,15 @@ export function IncidentScreen({ api }: { api: ApiClient }) {
         <main className="main incident-detail">
           <h2>{incident.incidentId}</h2>
 
+          {(incident.summary || incident.summaryError) && (
+            <FeedSummary summary={incident.summary} error={incident.summaryError} />
+          )}
+
           <h3>What the record evidences</h3>
           <dl className="incident-facts">
             <dt>Locus</dt>
             <dd>
-              <span className="pill">{vocabLabel(incident.locus)}</span>
+              <span className="pill">{locusLabel(incident.locus)}</span>
               {gloss && <p className="locus-meaning">{gloss.meaning}</p>}
               {gloss && (
                 // The blind spot travels with the locus. It is the half of the
@@ -220,8 +254,85 @@ export function IncidentScreen({ api }: { api: ApiClient }) {
                 </p>
               )}
             </dd>
+            {incident.job !== undefined && incident.job !== "" && (
+              <>
+                <dt>Job</dt>
+                <dd>
+                  <code className="incident-code">{incident.job}</code>
+                  <p className="empty-sub">
+                    The job that failed. Its failures are one incident until you give a verdict on it.
+                  </p>
+                </dd>
+              </>
+            )}
+            {incident.mainInputSource && (
+              <>
+                <dt>Main input source</dt>
+                <dd>
+                  {sourceLabel(incident.mainInputSource)}
+                  <p className="empty-sub">
+                    The client, org and object type the run's main input was registered under. Its object
+                    type is the domain key of that registration, not the file object type the Incidents list
+                    shows, which is read from the file's staging record. Each source of a process is a run
+                    condition of its own.
+                  </p>
+                </dd>
+              </>
+            )}
+            {incident.errorCode !== undefined && incident.errorCode !== "" && (
+              <>
+                <dt>Error code</dt>
+                <dd>
+                  <code className="incident-code">{incident.errorCode}</code>
+                  <p className="empty-sub">
+                    Read from the rule or operator that raised the rows, never from their values. Each
+                    code is an incident of its own.
+                  </p>
+                </dd>
+              </>
+            )}
+            {perRecord && (
+              <>
+                <dt>Error codes in this run</dt>
+                <dd>
+                  <RunCodes codes={codes} />
+                </dd>
+              </>
+            )}
             <dt>Session</dt>
-            <dd>{incident.sessionId}</dd>
+            <dd>
+              {incident.sessionId}
+              {perRecord && (
+                <p className="empty-sub">
+                  <Link to={processErrorsPath(incident.sessionId)}>View the session's process errors</Link>{" "}
+                  for the rows and their messages. This page shows no message, because a message can carry a
+                  record's values.
+                </p>
+              )}
+            </dd>
+            {/* What the session registered, so the incident's runs can be found
+                on Pipeline Status: a file's runs carry this session as their
+                input session, a domain table's as their own. */}
+            <dt>Source type</dt>
+            <dd>
+              {inputs.length === 0 ? (
+                <em className="unclaimed">nothing registered under this session</em>
+              ) : (
+                [...new Set(inputs.map((i) => i.sourceType))].join(", ")
+              )}
+            </dd>
+            <dt>File key</dt>
+            <dd>
+              {inputs.length === 0 ? (
+                <em className="unclaimed">nothing registered under this session</em>
+              ) : (
+                inputs.map((i) => (
+                  <code key={`${i.sourceType}:${i.fileKey}`} className="incident-file-key">
+                    {i.fileKey}
+                  </code>
+                ))
+              )}
+            </dd>
             <dt>Raised by</dt>
             <dd>
               {namesARun ? (
@@ -286,6 +397,34 @@ export function IncidentScreen({ api }: { api: ApiClient }) {
             </dd>
           </dl>
 
+          {incident.condition && (
+            <ConditionSection condition={incident.condition} incidentId={incident.incidentId} />
+          )}
+          {!incident.condition && (incident.conditionNote || incident.conditionError) && (
+            <section className="incident-condition" aria-label="Condition">
+              <h3>Condition</h3>
+              <p className="empty-sub">
+                {incident.conditionError
+                  ? `The condition could not be read: ${incident.conditionError}`
+                  : `No feed condition holds this incident: ${incident.conditionNote}`}
+              </p>
+            </section>
+          )}
+
+          {incident.runCondition && (
+            <RunConditionSection condition={incident.runCondition} incidentSessionId={incident.sessionId} />
+          )}
+          {!incident.runCondition && (incident.runConditionNote || incident.runConditionError) && (
+            <section className="incident-condition" aria-label="Run condition">
+              <h3>Run condition</h3>
+              <p className="empty-sub">
+                {incident.runConditionError
+                  ? `The run condition could not be read: ${incident.runConditionError}`
+                  : `No run condition holds this incident: ${incident.runConditionNote}`}
+              </p>
+            </section>
+          )}
+
           <h3>What has been claimed</h3>
           <dl className="incident-facts">
             <dt>Cause</dt>
@@ -336,6 +475,15 @@ export function IncidentScreen({ api }: { api: ApiClient }) {
 
           <h3>How this incident got here</h3>
           <Transitions rows={detail.transitions ?? []} />
+          {(incident.purgedIncidents ?? []).length > 0 && (
+            <ul className="purged-incidents" aria-label="Purged incidents">
+              {(incident.purgedIncidents ?? []).map((p) => (
+                <li key={p.incidentId} className="empty-sub">
+                  Named above, <code>{p.incidentId}</code>: {p.sentence}
+                </li>
+              ))}
+            </ul>
+          )}
 
           <h3>Your verdict</h3>
           {permitted.length === 0 ? (
@@ -431,6 +579,346 @@ export function IncidentScreen({ api }: { api: ApiClient }) {
  * whole visible consequence of the arrangement and it belongs where a supervisor
  * is deciding how much to trust the row.
  */
+/**
+ * A feed incident's summary. **It is rendered by the server from a fixed
+ * template and shown verbatim**: the paragraphs are the template's, so the
+ * screen keeps them and adds nothing. A summary that could not be rendered is
+ * said to be missing, with the server's reason, rather than left out.
+ */
+/** Why a condition ended, in words. */
+function endText(c: IncidentCondition): string {
+  if (c.unordered) return "Its session id is not a time, so it has no place in the feed's order: a condition of one.";
+  if (c.shared)
+    return "Its session carries findings of another feed at this locus too, so it is a condition of one.";
+  if (c.open) return "Open: the feed's latest delivery carries a finding here, so the next one may join it.";
+  switch (c.end) {
+    case "other_feed":
+      return `Ended at session ${c.endedBy}, which carries findings of another feed at this locus too.`;
+    case "day_boundary":
+      return `Ended before session ${c.endedBy}, the next with a finding: both fall before the feed's earliest remaining registration and on different days, so the deliveries between them cannot be seen.`;
+    default:
+      return `Ended at session ${c.endedBy}, the feed's next delivery, which carries no finding here (it was checked and passed, or could not be checked).`;
+  }
+}
+
+/**
+ * The incident's condition: every delivery it stands for, read live.
+ *
+ * **Live, because the basis cannot be.** The basis on the `detected -> triaged`
+ * transition is the condition as known when the incident was raised and is
+ * never updated: deliveries that joined since are recorded nowhere, and a
+ * previous condition's incident it said was not yet written may be written now.
+ * The server derives both again on every read, with the resolver shadow triage
+ * writes by, and this section renders what it said. Each delivery links to its
+ * session's incidents, so a delivery placed elsewhere (an incident written per
+ * delivery before conditions, or a new one after a person's verdict) is one
+ * click from its own.
+ */
+function ConditionSection({ condition: c, incidentId }: { condition: IncidentCondition; incidentId: string }) {
+  const first = c.deliveries[0];
+  const last = c.deliveries[c.deliveries.length - 1];
+  const prev = c.previous;
+  return (
+    <section className="incident-condition" aria-label="Condition">
+      <h3>Condition</h3>
+      <p>
+        Feed <code>{c.feed}</code>: {c.deliveries.length}{" "}
+        {c.deliveries.length === 1 ? "delivery" : "consecutive deliveries"} with a finding at this locus
+        {first && last && first !== last && (
+          <>
+            , from session {first.sessionId} to session {last.sessionId}
+          </>
+        )}
+        . This incident stands for {c.standsFor} of {c.deliveries.length}.
+      </p>
+      <p className="condition-end">{endText(c)}</p>
+      {c.sameDay && (
+        <p className="empty-sub">
+          Part of it falls before the feed's earliest remaining registration, where two findings belong to one
+          condition only when they were registered the same day.
+        </p>
+      )}
+      <table className="incident-table condition-deliveries">
+        <caption className="sr-only">The condition's deliveries, in the feed's order</caption>
+        <thead>
+          <tr>
+            <th scope="col">#</th>
+            <th scope="col">Session</th>
+            <th scope="col">File key</th>
+            <th scope="col">Detected</th>
+            <th scope="col">Checks</th>
+            <th scope="col">Incident</th>
+          </tr>
+        </thead>
+        <tbody>
+          {c.deliveries.map((d, i) => (
+            <tr key={d.sessionId}>
+              <td>{i + 1}</td>
+              <td>
+                <Link to={`/incidents/session/${encodeURIComponent(d.sessionId)}`}>{d.sessionId}</Link>
+              </td>
+              <td>
+                {d.fileKey !== "" ? (
+                  <code className="incident-file-key">{d.fileKey}</code>
+                ) : (
+                  <em className="unclaimed">no registration of the feed</em>
+                )}
+              </td>
+              <td>{d.firstDetectedAt}</td>
+              <td>{d.detectors.join(", ")}</td>
+              <td>
+                {d.incidentId === incidentId ? (
+                  <em>this incident</em>
+                ) : d.incidentId !== "" ? (
+                  <Link to={`/incidents/${encodeURIComponent(d.incidentId)}`}>{d.incidentId}</Link>
+                ) : (
+                  <em className="unclaimed">not raised yet</em>
+                )}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <p className="condition-previous">
+        <strong>Previous incident at this locus:</strong>{" "}
+        {prev === null ? (
+          "none. No earlier delivery of the feed has a finding here."
+        ) : prev.incident !== null ? (
+          <>
+            <Link to={`/incidents/${encodeURIComponent(prev.incident.incidentId)}`}>
+              {prev.incident.incidentId}
+            </Link>
+            , on session {prev.incident.sessionId}
+            {prev.inSameCondition
+              ? ", an earlier delivery of this condition"
+              : prev.condition
+                ? `, the feed's previous condition of ${prev.condition.deliveries} ${
+                    prev.condition.deliveries === 1 ? "delivery" : "deliveries"
+                  }`
+                : ""}
+            ,{" "}
+            {prev.incident.verdict === null
+              ? "with no verdict"
+              : `${vocabLabel(prev.incident.verdict.toStatus).toLowerCase()} by ${prev.incident.verdict.actor} at ${prev.incident.verdict.transitionedAt}`}
+            .
+          </>
+        ) : prev.condition !== null ? (
+          `the feed's previous condition, ${prev.condition.deliveries} ${
+            prev.condition.deliveries === 1 ? "delivery" : "deliveries"
+          } from session ${prev.condition.firstSessionId} to session ${prev.condition.lastSessionId}, has no incident yet; when it is raised it is written on its first delivery, session ${prev.condition.firstSessionId}.`
+        ) : (
+          "none."
+        )}
+      </p>
+    </section>
+  );
+}
+
+/**
+ * A run's error codes and the rows stored for each.
+ *
+ * **Counts, never a message.** A message's tail can carry a record's values, so
+ * the screen shows what the code says and how many rows carry it, and links to
+ * the session's Process Errors rows for the text. **The counts are a lower
+ * bound**: each operator stops storing rows at its maximum error count.
+ */
+function RunCodes({ codes }: { codes: RunCodeCount[] }) {
+  if (codes.length === 0) {
+    return (
+      <em className="unclaimed">
+        none stored: the run has been deleted, or it was triaged before error codes were stored
+      </em>
+    );
+  }
+  return (
+    <>
+      <table className="incident-table run-codes">
+        <caption className="sr-only">The run's error codes and the rows stored for each</caption>
+        <thead>
+          <tr>
+            <th scope="col">Code</th>
+            <th scope="col">
+              Rows <span className="col-note">at least</span>
+            </th>
+            <th scope="col">Reports</th>
+          </tr>
+        </thead>
+        <tbody>
+          {codes.map((c) => (
+            <tr key={c.code}>
+              <td>
+                <code className="incident-code">{c.code}</code>
+              </td>
+              <td>{c.storedRows}</td>
+              <td>{c.verdict === "present" ? "yes" : "no: below its threshold, or a debug code"}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <p className="empty-sub">
+        Rows stored, a lower bound: each operator stops storing rows at its maximum error count, so the run may
+        have failed more records than these.
+      </p>
+    </>
+  );
+}
+
+/**
+ * A run incident's run condition: the runs still held that it stands for, read
+ * live.
+ *
+ * **The count is of runs still held**, and the screen says so: retention deletes
+ * runs, and a deleted run is no member of any condition, so the count falls as
+ * the condition ages while first seen stays at the run the incident was written
+ * on. Each run links to its session's incidents, and, for per-record failures,
+ * to its Process Errors rows.
+ */
+/**
+ * A main input source as the page shows it: its org and object type, and its
+ * client. A part the registration left empty is left out rather than shown as
+ * a blank (an input registered with no org reads "object type … of client …").
+ */
+function sourceLabel(src: MainInputSource) {
+  const named: ReactNode[] = [];
+  if (src.org !== "") named.push(<>org <code>{src.org}</code></>);
+  if (src.objectType !== "") named.push(<>object type <code>{src.objectType}</code></>);
+  return (
+    <>
+      {named.map((part, i) => (
+        <Fragment key={i}>
+          {i > 0 && ", "}
+          {part}
+        </Fragment>
+      ))}
+      {src.client !== "" && (
+        <>
+          {named.length > 0 ? " of " : ""}client <code>{src.client}</code>
+        </>
+      )}
+    </>
+  );
+}
+
+/**
+ * A hypothesis's confidence for display, to two decimals. It is a ratio of
+ * evidence counts (the basis beside it), so a third reads 0.33 and not
+ * 0.3333333333333333; the stored value is unchanged.
+ */
+function confidenceLabel(confidence: number): string {
+  return Number.isFinite(confidence) ? confidence.toFixed(2) : String(confidence);
+}
+
+function RunConditionSection({
+  condition: c,
+  incidentSessionId,
+}: {
+  condition: RunCondition;
+  incidentSessionId: string;
+}) {
+  const later = c.conditionRuns - c.runsHeld;
+  const coded = c.errorCode !== undefined && c.errorCode !== "";
+  const perRecord = c.locus === "per_record_failures_reported";
+  return (
+    <section className="incident-condition" aria-label="Run condition">
+      <h3>Run condition</h3>
+      <p>
+        Process <code>{c.process}</code> for client <code>{c.client}</code>
+        {c.source && <>, main input source {sourceLabel(c.source)}</>}
+        {coded && (
+          <>
+            , error code <code className="incident-code">{c.errorCode}</code>
+          </>
+        )}
+        : this incident stands for {c.runsHeld} {c.runsHeld === 1 ? "run" : "runs"} still held, first seen{" "}
+        {c.firstSeen}
+        {c.lastSeen !== "" && <>, last seen {c.lastSeen}</>}.
+      </p>
+      <p className="empty-sub">
+        The count is of runs still held: it falls as retention deletes runs. First seen stays at the run this
+        incident was written on
+        {c.ownRunHeld ? "" : ", which has been deleted"}.
+      </p>
+      <p className="condition-end">
+        {c.open
+          ? "Open: no later run of the process has this finding absent, so the next run may join it."
+          : `Ended at session ${c.endedBy}, a later run of the process whose finding here is absent.`}
+      </p>
+      {later > 0 && (
+        <p className="empty-sub">
+          {later} later {later === 1 ? "run" : "runs"} of the condition{" "}
+          {later === 1 ? "is" : "are"} placed in a later incident, raised after a person's verdict.
+        </p>
+      )}
+      <table className="incident-table condition-runs">
+        <caption className="sr-only">The condition's runs placed in this incident, in start order</caption>
+        <thead>
+          <tr>
+            <th scope="col">#</th>
+            <th scope="col">Session</th>
+            <th scope="col">Started</th>
+            {coded && (
+              <th scope="col">
+                Rows <span className="col-note">at least</span>
+              </th>
+            )}
+            {perRecord && <th scope="col">Process errors</th>}
+          </tr>
+        </thead>
+        <tbody>
+          {c.runs.map((r, i) => (
+            <tr key={r.sessionId}>
+              <td>{i + 1}</td>
+              <td>
+                {r.sessionId === incidentSessionId ? (
+                  <>
+                    {r.sessionId} <em>this incident's run</em>
+                  </>
+                ) : (
+                  <Link to={`/incidents/session/${encodeURIComponent(r.sessionId)}`}>{r.sessionId}</Link>
+                )}
+              </td>
+              <td>{r.startTime}</td>
+              {coded && <td>{r.storedRows ?? ""}</td>}
+              {perRecord && (
+                <td>
+                  <Link to={processErrorsPath(r.sessionId)} aria-label={`Process errors of session ${r.sessionId}`}>
+                    View
+                  </Link>
+                </td>
+              )}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </section>
+  );
+}
+
+function FeedSummary({ summary, error }: { summary?: IncidentSummaryText; error?: string }) {
+  return (
+    <section className="feed-summary" aria-label="Summary">
+      <h3>Summary</h3>
+      {summary ? (
+        <>
+          {summary.text.split("\n\n").map((p, i) => (
+            <p key={i}>{p.replace(/\s+/g, " ")}</p>
+          ))}
+          {summary.violations.length > 0 && (
+            <p className="empty-sub" role="status">
+              The summary could not say everything its template asks for: {summary.violations.join("; ")}
+            </p>
+          )}
+          <p className="empty-sub">Rendered by {summary.renderedBy}. No model wrote it.</p>
+        </>
+      ) : (
+        <p className="empty-sub" role="status">
+          No summary could be rendered for this feed incident: {error}
+        </p>
+      )}
+    </section>
+  );
+}
+
 function Transitions({ rows }: { rows: IncidentTransitionRow[] }) {
   if (rows.length === 0) {
     return (
@@ -498,7 +986,7 @@ function Hypothesis({ h, incidentLocus }: { h: HypothesisRow; incidentLocus: str
     <li>
       <span className="hypothesis-head">
         <strong>#{h.rank}</strong> {h.cause}
-        <span className="pill">confidence {h.confidence}</span>
+        <span className="pill">confidence {confidenceLabel(h.confidence)}</span>
         {h.causeCategory === "" ? (
           <em className="unclaimed">no class named</em>
         ) : (
@@ -511,7 +999,7 @@ function Hypothesis({ h, incidentLocus }: { h: HypothesisRow; incidentLocus: str
         )}
         {elsewhere && (
           <span className="pill pill-warn" role="status">
-            raised at {vocabLabel(h.locus)}, not this incident's locus
+            raised at {locusLabel(h.locus)}, not this incident's locus
           </span>
         )}
       </span>

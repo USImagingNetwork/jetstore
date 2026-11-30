@@ -3,9 +3,9 @@ package main
 // The session tables of a /purgeData reset_domain_tables.
 //
 // The test needs JETS_TEST_DSN and is skipped otherwise; it rebuilds the
-// database jm_purgedata_reset. Locally:
+// database purgedata_reset_test. Locally:
 //
-//	docker run -d --rm --name jmpd-pg -e POSTGRES_PASSWORD=pw -p 55433:5432 postgres:15
+//	docker run -d --rm --name purgedata-pg -e POSTGRES_PASSWORD=pw -p 55433:5432 postgres:15
 //	JETS_TEST_DSN=postgres://postgres:pw@localhost:55433/postgres?sslmode=disable \
 //	  go test -count=1 ./jets/apiserver/ -run ResetSessionTables
 
@@ -21,7 +21,7 @@ import (
 // longer exists. It archives them instead, with their details, so no status row
 // outlives its session and the runs stay readable in pipeline_execution_history.
 func TestResetSessionTablesArchivesEveryRun(t *testing.T) {
-	pool := purgetest.DB(t, "jm_purgedata_reset")
+	pool := purgetest.DB(t, "purgedata_reset_test")
 	ctx := context.Background()
 	var keys []int
 	keys = append(keys, purgetest.Seed(t, pool, purgetest.Session{ID: "1001", Client: "c1", Registered: true,
@@ -60,5 +60,30 @@ func TestResetSessionTablesArchivesEveryRun(t *testing.T) {
 	if counts["jetsapi.input_loader_status"] != 3 || counts["jetsapi.source_period"] != 1 {
 		t.Errorf("input_loader_status %d, source_period %d: the reset touched a table it does not own",
 			counts["jetsapi.input_loader_status"], counts["jetsapi.source_period"])
+	}
+}
+
+// A reset drops every domain table and unregisters every delivery, so no
+// claim-set summary can be read again: the summaries are truncated with the
+// registries. A database without the table resets as before (the test above).
+func TestResetSessionTablesClearsClaimSetSummaries(t *testing.T) {
+	pool := purgetest.DB(t, "purgedata_reset_test")
+	ctx := context.Background()
+	purgetest.Seed(t, pool, purgetest.Session{ID: "1001", Client: "c1", Registered: true,
+		DomainTables: []string{"ObjectA"}})
+	purgetest.Exec(t, pool, `CREATE TABLE jetsapi.claim_set_summary (
+		table_name text NOT NULL, delivery_session_id text NOT NULL, session_id text NOT NULL,
+		PRIMARY KEY (table_name, delivery_session_id))`)
+	purgetest.Exec(t, pool, `INSERT INTO jetsapi.claim_set_summary VALUES ('ObjectA', '1001', '1001')`)
+
+	if err := resetSessionTables(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM jetsapi.claim_set_summary`).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if n != 0 {
+		t.Errorf("claim_set_summary holds %d rows after the reset, want 0", n)
 	}
 }

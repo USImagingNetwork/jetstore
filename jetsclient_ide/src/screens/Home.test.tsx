@@ -28,7 +28,7 @@
 
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { MemoryRouter, Route, Routes } from "react-router-dom";
+import { MemoryRouter, Route, Routes, useParams } from "react-router-dom";
 
 import { ApiClient } from "../api/client";
 import { ApiProvider } from "../shell/capabilities";
@@ -81,14 +81,28 @@ const registryRows: (string | null)[][] = [
  * `session_registry_view` rows, positional in `sessionRegistryTable.tc.json`'s
  * column order: session_id, client, source_type, year, month, day, file_key,
  * process_name, status, last_update, deletion_status,
- * deletion_reason, deletion_requested_by, deletion_requested_at, session_num,
- * source_period_key. A live file session, a mapping session with a deletion
+ * deletion_reason, deletion_requested_by, deletion_requested_at,
+ * table_data_purged_at, session_num, source_period_key. A live file session, a mapping session with a deletion
  * queued, and a user's tombstone.
  */
 const sessionRows: (string | null)[][] = [
-  ["1001", "acme", "file", "2026", "11", "1", "s3://in/claims.csv", null, null, "2026-11-01 10:00", null, null, null, null, "1001", "7"],
-  ["2002", "(unknown)", "domain_table", "2026", "11", "2", null, "map_records", "completed", "2026-11-02 10:00", "pending", "user", "u@x", "2026-11-08 09:00", "2002", "7"],
-  ["3003", "acme", "file", "2026", "11", null, null, null, null, "2026-11-04 10:00", "done", "user", "u@x", "2026-11-03 09:00", "3003", null],
+  ["1001", "acme", "file", "2026", "11", "1", "s3://in/claims.csv", null, null, "2026-11-01 10:00", null, null, null, null, null, "1001", "7"],
+  ["2002", "(unknown)", "domain_table", "2026", "11", "2", null, "map_records", "completed", "2026-11-02 10:00", "pending", "user", "u@x", "2026-11-08 09:00", null, "2002", "7"],
+  ["3003", "acme", "file", "2026", "11", null, null, null, null, "2026-11-04 10:00", "done", "user", "u@x", "2026-11-03 09:00", null, "3003", null],
+];
+
+/**
+ * The three execution pop-ups' tables, positional in their documents' column
+ * order: `pipelineExecDetailsTable` (twelve), `cpipesExecDetailsTable` (seven)
+ * and `processErrorsTable` (eleven). Each holds one cell no other table here
+ * does, so a case can wait for the pop-up's own rows.
+ */
+const detailRows: (string | null)[][] = [
+  ["101", "0", "failed", "shard 0 could not parse row 44", "p1", "load", "12", "4000", "7", "0", "0", "00:00:31"],
+];
+const statsRows: (string | null)[][] = [["pc1", "reducing01", "8", "220", "44000", "43000", "sess-1"]];
+const errorRows: (string | null)[][] = [
+  ["11", "1", "pc1", "claim", "CLM-1", "jk-1", "dob", "date of birth is in the future", "sess-1", "0", "now"],
 ];
 
 /** `process_config` rows, as the Session Registry filters' process list reads them. */
@@ -100,12 +114,15 @@ const resubmitSessionsResponse: { status: number; body: unknown } = {
   body: { resubmitted: 1, sessions: ["9009"], no_run: [], already_pending: [] },
 };
 
-/** `pipeline_execution_status_archive` rows: the pipelines columns, then archived_at and archive_reason. */
+/**
+ * `pipeline_execution_status_archive` rows: the pipelines columns, then archived_at and archive_reason,
+ * in `pipelineArchiveTable.tc.json`'s order (26 since *Skipped Steps*, 2026-11-28).
+ */
 const archiveRows: (string | null)[][] = [
   [
     "9", "pc1", "acme", "map_records", "claim", "2026", "8", "25", "completed",
-    "s3://in/old.csv", "sess-9", "req-9", null, null, "42", "{}", "u@x", "00:02:00", "then",
-    "2026-11-08 09:30", "user",
+    "s3://in/old.csv", "sess-9", "in-9", "req-9", null, "42", "{}", "4000", "0", null, null,
+    "2 merge_inputs (merge): empty stage", "u@x", "00:02:00", "then", "2026-11-08 09:30", "user",
   ],
 ];
 
@@ -210,7 +227,13 @@ function stubServer() {
                 ? archiveRows
                 : from === "process_config"
                   ? processRows
-                  : registryRows;
+                  : from === "pipeline_execution_details"
+                    ? detailRows
+                    : from === "cpipes_execution_status_details"
+                      ? statsRows
+                      : from === "process_errors"
+                        ? errorRows
+                        : registryRows;
         return new Response(JSON.stringify({ rows, totalRowCount: rows.length }), { status: 200 });
       }
       case "raw_query": {
@@ -283,6 +306,7 @@ async function mount(entry = "/home", marker = PIPELINES_MARKER) {
             <Routes>
               <Route path="/home" element={<Home api={api} />} />
               <Route path="/executionStatusDetails/:session_id" element={<div>details screen</div>} />
+              <Route path="/incidents/session/:session_id" element={<SessionIncidentsProbe />} />
             </Routes>
           </MemoryRouter>
         </PromptsProvider>
@@ -463,9 +487,9 @@ describe("the screen", () => {
       laziness rather than any particular table.
     */
     const { posts } = await mount();
-    expect(readsOf(posts, "input_registry")).toHaveLength(0);
+    expect(readsOf(posts, "input_registry_live")).toHaveLength(0);
     await openTab("Data Registry", "claim_staging");
-    expect(readsOf(posts, "input_registry")).toHaveLength(1);
+    expect(readsOf(posts, "input_registry_live")).toHaveLength(1);
   });
 });
 
@@ -500,7 +524,7 @@ describe("the three filters, none of which is visible on the screen", () => {
     await openTab("Data Registry", "claim_staging");
     for (const [table, column] of [
       ["pipeline_execution_status", "client"],
-      ["input_registry", "client"],
+      ["input_registry_live", "client"],
     ] as const) {
       const where = lastRead(posts, table)!["whereClauses"] as Record<string, unknown>[];
       expect(where).toContainEqual({ table, column, values: ["acme"] });
@@ -521,9 +545,9 @@ describe("the three filters, none of which is visible on the screen", () => {
     expect((pipelines ?? []).some((w) => w["column"] === "client")).toBe(false);
 
     await openTab("Data Registry", "claim_staging");
-    const registry = lastRead(posts, "input_registry")!["whereClauses"] as Record<string, unknown>[];
+    const registry = lastRead(posts, "input_registry_live")!["whereClauses"] as Record<string, unknown>[];
     expect(registry).toContainEqual({
-      table: "input_registry",
+      table: "input_registry_live",
       column: "client",
       not_in_values: ["Any"],
     });
@@ -562,9 +586,9 @@ describe("the three filters, none of which is visible on the screen", () => {
     expect(pipelines.some((w) => w["column"] === "last_update")).toBe(false);
 
     await openTab("Data Registry", "claim_staging");
-    const registry = lastRead(posts, "input_registry")!["whereClauses"] as Record<string, unknown>[];
+    const registry = lastRead(posts, "input_registry_live")!["whereClauses"] as Record<string, unknown>[];
     expect(registry).toContainEqual({
-      table: "input_registry",
+      table: "input_registry_live",
       column: "last_update",
       ge: "now()-interval '3 days'",
     });
@@ -572,7 +596,7 @@ describe("the three filters, none of which is visible on the screen", () => {
 });
 
 describe("the table's buttons", () => {
-  it("draws both action rows — eight above and five below", async () => {
+  it("draws both action rows — eight above and six below", async () => {
     // The other half: `secondRowActions` was authored and nothing drew it.
     // `TableView` draws both bars, and this table is the reason it has to.
     await mount();
@@ -590,6 +614,7 @@ describe("the table's buttons", () => {
       "View Process Errors",
       "View Failure Details",
       "View Execution Stats",
+      "View Incident",
       "Resubmit",
     ]) {
       expect(button(label)).toBeTruthy();
@@ -658,20 +683,97 @@ describe("the table's buttons", () => {
     expect((button("Clear Filters") as HTMLButtonElement).disabled).toBe(false);
   });
 
-  it("navigates in-app to a screen this app serves", async () => {
+  /**
+   * ~~*navigates in-app to a screen this app serves*~~, with *View Execution
+   * Details*, until 2026-11-28. The three execution buttons open a pop-up over
+   * Home now (`ExecutionPopup.tsx`), and the cases below are about that; the
+   * in-app navigation is still *View Incident*'s, tested next.
+   */
+  it.each([
+    ["View Execution Details", "Pipeline Execution Details", "pipeline_execution_details", "shard 0 could not parse row 44"],
+    ["View Process Errors", "Pipeline Execution Errors", "process_errors", "date of birth is in the future"],
+    ["View Execution Stats", "CPIPES Execution Details", "cpipes_execution_status_details", "reducing01"],
+  ])("%s opens a pop-up over Home, for the selected run, and leaves the selection when it closes", async (label, title, table, cell) => {
+    const { posts } = await mount();
+    await openTab("Pipelines Status", "00:01:12");
+    await selectRow("00:01:12");
+    const reads = readsOf(posts, "pipeline_execution_status").length;
+
+    const opener = button(label);
+    opener.focus();
+    fireEvent.click(opener);
+    const dialog = await screen.findByRole("dialog", { name: title });
+    // The pop-up's own table, for the selected run's session: the request, not
+    // only the rows, as for every table here.
+    await within(dialog).findByText(cell);
+    expect(within(dialog).getByText("Session sess-1")).toBeTruthy();
+    const where = lastRead(posts, table)!["whereClauses"] as Record<string, unknown>[];
+    expect(where).toContainEqual(expect.objectContaining({ column: "session_id", values: ["sess-1"] }));
+    // Home is still mounted under it: no route moved, and the stub route that
+    // the navigation used to reach never renders.
+    expect(screen.queryByText("details screen")).toBeNull();
+
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    // The run is still selected, the table was not asked again, and focus is
+    // back on the button.
+    const row = screen.getByText("00:01:12").closest("tr")!;
+    expect((within(row).getByRole("checkbox") as HTMLInputElement).checked).toBe(true);
+    expect(readsOf(posts, "pipeline_execution_status")).toHaveLength(reads);
+    expect(document.activeElement).toBe(button(label));
+  });
+
+  it("closes an execution pop-up on Escape, and the selection stays", async () => {
     await mount();
     await openTab("Pipelines Status", "00:01:12");
     await selectRow("00:01:12");
-
-    // `/executionStatusDetails/:session_id` is served here, so this
-    // is a router navigation and the stub route renders.
-    //
-    // **The title said "and to Flutter for one it does not" until Flutter was retired**, and the
-    // body never asserted that half — which is why it kept passing when the
-    // fallback was replaced. A test name is not a test, and this one was
-    // describing behaviour nothing checked.
     fireEvent.click(button("View Execution Details"));
-    await screen.findByText("details screen");
+    const dialog = await screen.findByRole("dialog", { name: "Pipeline Execution Details" });
+    await within(dialog).findByText("shard 0 could not parse row 44");
+    // Escape is the browser's `cancel` on the dialog.
+    fireEvent(dialog, new Event("cancel", { cancelable: true }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    const row = screen.getByText("00:01:12").closest("tr")!;
+    expect((within(row).getByRole("checkbox") as HTMLInputElement).checked).toBe(true);
+  });
+
+  it("keeps the pop-up table's own paging and sorting", async () => {
+    const { posts } = await mount();
+    await openTab("Pipelines Status", "00:01:12");
+    await selectRow("00:01:12");
+    fireEvent.click(button("View Execution Details"));
+    const dialog = await screen.findByRole("dialog", { name: "Pipeline Execution Details" });
+    await within(dialog).findByText("shard 0 could not parse row 44");
+    const before = readsOf(posts, "pipeline_execution_details").length;
+    // A sortable header is a button in the table's own header.
+    fireEvent.click(within(dialog).getByRole("button", { name: /Status/ }));
+    await waitFor(() => expect(readsOf(posts, "pipeline_execution_details").length).toBeGreaterThan(before));
+    const sorted = lastRead(posts, "pipeline_execution_details")!;
+    expect(sorted["sortColumn"]).toBe("status");
+    // Still the selected run's rows.
+    expect(sorted["whereClauses"]).toContainEqual(
+      expect.objectContaining({ column: "session_id", values: ["sess-1"] }),
+    );
+  });
+
+  it("opens the incidents of the selected run's session, for a holder of agent_supervision", async () => {
+    // *View Incident*: the incidents page for the run's session, where the
+    // server adds the run's input session, and so the incident of a feed
+    // condition the delivery it read joined. Disabled, never hidden, without
+    // the capability.
+    await mount();
+    await openTab("Pipelines Status", "00:01:12");
+    await selectRow("00:01:12");
+    expect(button("View Incident").hasAttribute("disabled")).toBe(true);
+    cleanup();
+
+    loginCapabilities = ["run_pipelines", "agent_supervision"];
+    await mount();
+    await openTab("Pipelines Status", "00:01:12");
+    expect(button("View Incident").hasAttribute("disabled")).toBe(true);
+    await selectRow("00:01:12");
+    fireEvent.click(button("View Incident"));
+    expect(await screen.findByText("incidents of sess-1")).toBeTruthy();
   });
 
   it("asks for a session id list with a prompt, and filters on the answer", async () => {
@@ -683,16 +785,23 @@ describe("the table's buttons", () => {
     const { posts } = await mount();
     await openTab("Pipelines Status", "00:01:12");
     fireEvent.click(button("Set Session Id"));
-    expect(await answerPrompt("sess-1, sess-2")).toBe("Enter session IDs comma separated to filter");
+    expect(await answerPrompt("sess-1, sess-2")).toBe("Enter session IDs comma separated to filter (a run's own session or its input's)");
     await waitFor(() => {
       const where = lastRead(posts, "pipeline_execution_status")!["whereClauses"] as Record<
         string,
         unknown
       >[];
+      // The run's own session or its input's: a file's session finds the run
+      // that read the file (2026-11-23).
       expect(where).toContainEqual({
         table: "pipeline_execution_status",
         column: "session_id",
         values: ["sess-1", "sess-2"],
+        orWith: {
+          table: "pipeline_execution_status",
+          column: "input_session_id",
+          values: ["sess-1", "sess-2"],
+        },
       });
     });
   });
@@ -1008,6 +1117,12 @@ function seedStatusFilterOnly() {
 }
 
 /** Selects the row containing the given text and waits for the tick to settle. */
+/** Stands where the incidents page of a session would render. */
+function SessionIncidentsProbe() {
+  const { session_id: sessionId = "" } = useParams();
+  return <div>incidents of {sessionId}</div>;
+}
+
 async function selectRow(text: string) {
   const row = screen.getByText(text).closest("tr")!;
   const box = within(row).getByRole("checkbox") as HTMLInputElement;
@@ -1202,6 +1317,14 @@ describe("Session Registry and Archived Pipelines", () => {
     await openTab("Archived Pipelines", ARCHIVE_MARKER);
     expect(readsOf(posts, "pipeline_execution_status_archive")).toHaveLength(1);
     expect(screen.getAllByRole("tabpanel")).toHaveLength(1);
+  });
+
+  it("shows the archived run's Skipped Steps, as Pipelines Status does", async () => {
+    // The archive keeps the column (jetstore#2688) and until 2026-11-28 the tab did not show it.
+    await mount("/home?tab=pipelineArchiveTable", ARCHIVE_MARKER);
+    const panel = within(screen.getByRole("tabpanel"));
+    expect(panel.getByRole("columnheader", { name: /Skipped Steps/ })).toBeTruthy();
+    expect(panel.getByText("2 merge_inputs (merge): empty stage")).toBeTruthy();
   });
 
   it("opens on the tab the address names, which is where a flow returns to", async () => {

@@ -41,9 +41,9 @@ const shardRows: JetsRow[] = [
   ["102", "1", "failed", "boom: the loader could not parse row 44", "p2", "load", "9", "3000", "7", "0", "0", "00:00:12"],
 ];
 
-/** `cpipesExecDetailsTable`'s seven. */
+/** `cpipesExecDetailsTable`'s eight (Step Index added 2026-11-28). */
 const stepRows: JetsRow[] = [
-  ["loadClaims", "reducing", "8", "220", "44000", "43000", "sess-9"],
+  ["loadClaims", "1", "reducing", "8", "220", "44000", "43000", "sess-9"],
 ];
 
 interface Posted {
@@ -184,7 +184,7 @@ describe("the document is what the request is built from", () => {
       fromClauses: [{ schema: "jetsapi", table: "pipeline_execution_details" }],
       sortColumn: "shard_id",
       sortAscending: true,
-      limit: 10,
+      limit: 20,
     });
     cleanup();
 
@@ -194,19 +194,20 @@ describe("the document is what the request is built from", () => {
       fromClauses: [{ schema: "jetsapi", table: "cpipes_execution_status_details" }],
       sortColumn: "total_input_files_size_mb",
       sortAscending: false,
-      limit: 10,
+      limit: 20,
     });
   });
 
   it("hides the key column and draws the rest", async () => {
     // `key` is `isHidden` and is the only hidden column of either table, so the
-    // header row is eleven wide over twelve configured columns. Asserted because
+    // header row is twelve wide over thirteen configured columns (Step Index
+    // added 2026-11-28). Asserted because
     // it is the one place the *document's* column list and the *rendered* table
     // are allowed to differ.
     await mount("status", "sess-1");
     await screen.findByText("completed");
     expect(screen.queryByRole("button", { name: /^Key/ })).toBeNull();
-    expect(screen.getAllByRole("columnheader").length).toBe(11);
+    expect(screen.getAllByRole("columnheader").length).toBe(12);
   });
 });
 

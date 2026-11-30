@@ -28,13 +28,23 @@
  * and the default should be what awaits a decision.
  */
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { Link } from "react-router-dom";
 
 import { SessionExpiredError, type ApiClient } from "../api/client";
+import { Pager, showsPager, usePaging } from "../datatable/Pager";
+import { lastPageIndex } from "../datatable/model";
 import { useNotifications } from "../shell/notifications";
+import { selectedClient, subscribeToClient } from "../shell/selectedClient";
 import "./proposals.css";
-import { AGENT_SUPERVISION, ProposalsApi, stateLabel, type ProposalRow } from "./api";
+import {
+  AGENT_SUPERVISION,
+  ProposalsApi,
+  incidentPath,
+  isIncidentTrigger,
+  stateLabel,
+  type ProposalRow,
+} from "./api";
 
 /**
  * The states that still want a human. Everything before a decision is taken,
@@ -70,6 +80,9 @@ const OPEN_STATES = [
 
 type Filter = "pending" | "open" | "all";
 
+/** The page sizes offered, the first being where the list starts; paged on the server. */
+export const PROPOSAL_PAGE_SIZES = [20, 40, 100, 200] as const;
+
 /** What the server is asked for, per filter. `all` sends none and means all. */
 const STATES_FOR: Record<Filter, string[]> = {
   pending: PENDING_STATES,
@@ -83,12 +96,32 @@ const EMPTY_FOR: Record<Filter, string> = {
   all: "No proposals.",
 };
 
+/**
+ * Where a row's file object type comes from: the incident the proposal was
+ * drafted from, read as the Incidents list reads it. It is the object type of
+ * the file, read from its staging record, and not the domain key the input was
+ * registered under, which the incident's page names as its main input source:
+ * the two take the same values and are often different.
+ */
+export const FILE_OBJECT_TYPE_TITLE =
+  "The object type of the file of the incident the proposal was drafted from (a run's main input file, or the delivered file), read from the file's staging record by its file key, as the Incidents list shows it. Not the domain key the input is registered under, which the incident's page names as its main input source. Blank for a proposal an agent's run produced, or when the file has no staging record.";
+
 export function ProposalsScreen({ api }: { api: ApiClient }) {
   const proposals = useMemo(() => new ProposalsApi(api), [api]);
   const { setError } = useNotifications();
 
   const [filter, setFilter] = useState<Filter>("pending");
   const [rows, setRows] = useState<ProposalRow[]>([]);
+  const [total, setTotal] = useState(0);
+  const paging = usePaging(PROPOSAL_PAGE_SIZES);
+  // The shell's client filter. A proposal has the client of the incident it
+  // names; one an authoring run produced has none, and is shown only when no
+  // client is selected.
+  const client = useSyncExternalStore(subscribeToClient, selectedClient) ?? "";
+  const { page, rowsPerPage, offset, setPage } = paging;
+  useEffect(() => setPage(0), [filter, client, setPage]);
+  // Only the latest read is shown, as on the Incidents screen.
+  const latest = useRef(0);
   const [busy, setBusy] = useState(false);
   const [loaded, setLoaded] = useState(false);
 
@@ -106,19 +139,29 @@ export function ProposalsScreen({ api }: { api: ApiClient }) {
       return;
     }
     setBusy(true);
+    const ticket = ++latest.current;
     try {
-      setRows(await proposals.list(STATES_FOR[filter]));
+      const list = await proposals.list(STATES_FOR[filter], { limit: rowsPerPage, offset, client });
+      if (ticket !== latest.current) return;
+      if (list.proposals.length === 0 && page > 0 && list.total > 0) {
+        setPage(lastPageIndex(list.total, rowsPerPage));
+        return;
+      }
+      setRows(list.proposals);
+      setTotal(list.total);
       setLoaded(true);
     } catch (err) {
+      if (ticket !== latest.current) return;
       if (!(err instanceof SessionExpiredError)) {
         setError(err instanceof Error ? err.message : String(err));
       }
       setRows([]);
+      setTotal(0);
       setLoaded(true);
     } finally {
-      setBusy(false);
+      if (ticket === latest.current) setBusy(false);
     }
-  }, [proposals, filter, canSupervise, setError]);
+  }, [proposals, filter, canSupervise, setError, rowsPerPage, offset, client, page, setPage]);
 
   useEffect(() => {
     void load();
@@ -158,7 +201,7 @@ export function ProposalsScreen({ api }: { api: ApiClient }) {
       </div>
 
       <div className="body">
-        <main className="main">
+        <main className="main main-scroll">
           {rows.length === 0 && loaded ? (
             <div className="empty">
               <p>{EMPTY_FOR[filter]}</p>
@@ -172,6 +215,10 @@ export function ProposalsScreen({ api }: { api: ApiClient }) {
               <thead>
                 <tr>
                   <th scope="col">Proposal</th>
+                  <th scope="col">Client</th>
+                  <th scope="col" title={FILE_OBJECT_TYPE_TITLE}>
+                    File object type
+                  </th>
                   <th scope="col">State</th>
                   <th scope="col">Trigger</th>
                   <th scope="col">Tests</th>
@@ -190,13 +237,28 @@ export function ProposalsScreen({ api }: { api: ApiClient }) {
                         </span>
                       )}
                     </th>
+                    <td>{r.client}</td>
+                    <td>{r.objectType}</td>
                     <td>
                       <span className="pill">{stateLabel(r.approvalState)}</span>
                       {r.transitions.length === 0 && (
                         <span className="empty-sub"> terminal</span>
                       )}
                     </td>
-                    <td>{r.trigger}</td>
+                    <td>
+                      {r.trigger}
+                      {/* An incident trigger names the incident, linked to its
+                          page; a run trigger is shown as it always was, the
+                          run being one click in, on the proposal's page. */}
+                      {isIncidentTrigger(r.trigger) && r.triggerRef !== "" && (
+                        <>
+                          {" "}
+                          <Link to={incidentPath(r.triggerRef)} className="empty-sub">
+                            {r.triggerRef}
+                          </Link>
+                        </>
+                      )}
+                    </td>
                     <td className={r.generatedTestCount === 0 ? "count-zero" : ""}>
                       {r.generatedTestCount}
                     </td>
@@ -206,6 +268,17 @@ export function ProposalsScreen({ api }: { api: ApiClient }) {
                 ))}
               </tbody>
             </table>
+          )}
+          {showsPager(paging, total) && (
+            <Pager
+              page={page}
+              rowsPerPage={rowsPerPage}
+              sizes={paging.sizes}
+              totalRowCount={total}
+              rowsOnPage={rows.length}
+              onPage={setPage}
+              onRowsPerPage={paging.setRowsPerPage}
+            />
           )}
         </main>
       </div>

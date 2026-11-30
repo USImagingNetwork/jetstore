@@ -1,6 +1,6 @@
 """Emit the applicability matrix as one generated Go data file.
 
-The plan's §5.2.2 staging: `pipes_model.go` stays hand-written (the Go struct
+Staged: `pipes_model.go` stays hand-written (the Go struct
 emitter is proven on the greenfield `jets_agentic` types first), but the cheap
 80% of the benefit ships now - a single generated file carrying the matrix as
 data, compiled into `compute_pipes`, for the validator and the schema overlay
@@ -36,8 +36,10 @@ package compute_pipes
 type ContractField struct {
 	// Required is true when an authored document must carry the field.
 	Required bool
-	// RequiredWhen carries the conditional-requirement expression
-	// (e.g. "absent(expr_pos)") when the requirement is conditional.
+	// RequiredWhen carries the conditional-requirement expression when the
+	// requirement is conditional: clauses present(k), absent(k) and
+	// equals(k, v), joined by " and " (e.g. "absent(expr_pos)",
+	// "equals(claim_set_summary_config.mode, partial)").
 	RequiredWhen string
 	// Values is the closed value range for enum-like string fields, nil
 	// when the field is free-form.

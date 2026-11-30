@@ -9,18 +9,22 @@ import (
 	"time"
 
 	"log"
+	"math"
 	"net/http"
 	"os"
 	"os/exec"
+	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/artisoft-io/jetstore/jets/awsi"
 	"github.com/artisoft-io/jetstore/jets/compute_pipes"
+	"github.com/artisoft-io/jetstore/jets/inputregistry"
 	"github.com/artisoft-io/jetstore/jets/jetrules/rdf"
 	"github.com/artisoft-io/jetstore/jets/utils"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -151,11 +155,34 @@ func (ctx *DataTableContext) InsertPipelineExecutionStatus(dataTableAction *Data
 	// before anything is read or written. Unchecked, a missing file_key let the
 	// row be inserted and then panicked the handler at the start, leaving a
 	// submitted run that nothing would start.
+	//
+	// main_input_registry_key is read here too, for the same reason: it was
+	// parsed only after the insert, so a start without it answered 500 with the
+	// run committed. It is stored back as an int64, so the lookup, the insert and
+	// the start read one value: a JSON number arrives as a float64, and one of
+	// 1,000,000 or more was formatted 1e+06 and failed the start's ParseInt.
 	var startFields map[string]string
+	var mainInputRegistryKey int64
+	if strings.HasSuffix(dataTableAction.FromClauses[0].Table, "pipeline_execution_status") {
+		if v := dataTableAction.Data[irow]["main_input_registry_key"]; v != nil {
+			mainInputRegistryKey, err = registryKeyOf(v)
+			if err != nil {
+				httpStatus = http.StatusBadRequest
+				err = fmt.Errorf("error: main_input_registry_key in request to start a pipeline: %v", err)
+				return
+			}
+			dataTableAction.Data[irow]["main_input_registry_key"] = mainInputRegistryKey
+		}
+	}
 	if dataTableAction.FromClauses[0].Table == "pipeline_execution_status" && status == "submitted" {
 		startFields, err = requiredStrings(dataTableAction.Data[irow], "file_key", "client", "user_email")
 		if err != nil {
 			httpStatus = http.StatusBadRequest
+			return
+		}
+		if dataTableAction.Data[irow]["main_input_registry_key"] == nil {
+			httpStatus = http.StatusBadRequest
+			err = errors.New("error: missing main_input_registry_key in request to start a pipeline")
 			return
 		}
 	}
@@ -166,7 +193,17 @@ func (ctx *DataTableContext) InsertPipelineExecutionStatus(dataTableAction *Data
 		if inputRegistryKey != nil {
 			var inSessionId string
 			var requestId sql.NullString
-			stmt := "SELECT session_id, request_id FROM jetsapi.input_registry WHERE key = $1"
+			// A live registration: a run is not started on one whose session was
+			// deleted (marked), whose data is gone.
+			var live string
+			live, err = inputregistry.LiveRelation(context.Background(), ctx.Dbpool)
+			if err != nil {
+				log.Printf("While getting the live input_registry relation: %v", err)
+				httpStatus = http.StatusInternalServerError
+				err = errors.New("error while reading from a table")
+				return
+			}
+			stmt := "SELECT session_id, request_id FROM " + live + " WHERE key = $1"
 			err = ctx.Dbpool.QueryRow(context.Background(), stmt, inputRegistryKey).Scan(&inSessionId, &requestId)
 			if err != nil {
 				log.Printf("While getting session_id, request_id from input_registry for inserting in table %s: %v", dataTableAction.FromClauses[0].Table, err)
@@ -181,12 +218,9 @@ func (ctx *DataTableContext) InsertPipelineExecutionStatus(dataTableAction *Data
 		// rather than taken from the request: the caller is a browser and the
 		// workspace is a property of the deployment. See workspace_binding.go.
 		setWorkspaceBinding(ctx.Dbpool, dataTableAction.Data[irow])
-		//=============
-		// Need to get:
-		//	- DevMode: run_report_only, run_server_only, run_server_reports
-		//  - State Machine URI: serverSM, serverv2SM, reportsSM, and cpipesSM
-		// from process_config table
-		// ----------------------------
+		// The process's devmode_code, which a workstation run reads
+		// (runPipelineLocally), and its state_machine_name, which a deployment
+		// starts (startStateMachine).
 		processName, ok = dataTableAction.Data[irow]["process_name"].(string)
 		if !ok {
 			httpStatus = http.StatusBadRequest
@@ -199,6 +233,26 @@ func (ctx *DataTableContext) InsertPipelineExecutionStatus(dataTableAction *Data
 			httpStatus = http.StatusInternalServerError
 			err = fmt.Errorf("while getting devModeCode, stateMachineName from process_config WHERE process_name = '%v': %v", processName, err)
 			return
+		}
+		// A run that is to start names a state machine JetStore has, or it is
+		// refused here, before its row is written, on a workstation too. Before,
+		// the row was inserted and the start failed after it, leaving a submitted
+		// run that nothing ran until it timed out.
+		if status == "submitted" || status == "pending" {
+			if err = checkStateMachineName(processName, stateMachineName); err != nil {
+				httpStatus = http.StatusBadRequest
+				return
+			}
+		}
+		// Likewise a run a workstation is to start names a devmode code it
+		// runs. Before, a code of the removed server path inserted the row and
+		// then failed the run, and any other value marked it completed having
+		// run nothing.
+		if ctx.DevMode && status == "submitted" {
+			if err = checkDevModeCode(processName, devModeCode); err != nil {
+				httpStatus = http.StatusBadRequest
+				return
+			}
 		}
 
 		// Check for pipeline throttling
@@ -270,27 +324,6 @@ func (ctx *DataTableContext) InsertPipelineExecutionStatus(dataTableAction *Data
 
 	case "pipeline_execution_status":
 		if status == "submitted" {
-			var mainInputRegistryKey int64
-			switch vv := dataTableAction.Data[irow]["main_input_registry_key"].(type) {
-			case string:
-				mainInputRegistryKey, err = strconv.ParseInt(vv, 10, 64)
-				if err != nil {
-					httpStatus = http.StatusInternalServerError
-					err = fmt.Errorf("while converting main_input_registry_key to int64: %v", err)
-					return
-				}
-			case int:
-				mainInputRegistryKey = int64(vv)
-			case int64:
-				mainInputRegistryKey = vv
-			default:
-				mainInputRegistryKey, err = strconv.ParseInt(fmt.Sprintf("%v", vv), 10, 64)
-				if err != nil {
-					httpStatus = http.StatusInternalServerError
-					err = fmt.Errorf("while converting main_input_registry_key to int64: %v", err)
-					return
-				}
-			}
 			task := &PendingTask{
 				Key:                  int64(peKey),
 				MainInputRegistryKey: sql.NullInt64{Int64: mainInputRegistryKey, Valid: true},
@@ -311,6 +344,43 @@ func (ctx *DataTableContext) InsertPipelineExecutionStatus(dataTableAction *Data
 		}
 	}
 	return
+}
+
+// registryKeyOf reads an input_registry key from a request row: a string of
+// digits, a Go integer, or a JSON number, which the request decoder gives as a
+// float64 (or a json.Number where it decodes with UseNumber). A float64 is read
+// exactly, refused when it is not a whole number or is past the range a float64
+// holds every integer of, rather than formatted with %v, which writes 1000000 as
+// 1e+06.
+func registryKeyOf(v any) (int64, error) {
+	switch x := v.(type) {
+	case string:
+		n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("%q is not an integer", x)
+		}
+		return n, nil
+	case json.Number:
+		n, err := x.Int64()
+		if err != nil {
+			return 0, fmt.Errorf("%s is not an integer", x)
+		}
+		return n, nil
+	case float64:
+		const maxExact = 1 << 53
+		if x != math.Trunc(x) || x > maxExact || x < -maxExact {
+			return 0, fmt.Errorf("%v is not an integer key", x)
+		}
+		return int64(x), nil
+	case int:
+		return int64(x), nil
+	case int32:
+		return int64(x), nil
+	case int64:
+		return x, nil
+	default:
+		return 0, fmt.Errorf("a %T is not a key", v)
+	}
 }
 
 // requiredStrings returns the named fields of a request row, refusing the row
@@ -625,6 +695,55 @@ func (ctx *DataTableContext) GetTaskThrottlingInfo(taskStatus string) (int64, in
 	return pipelineCount.Int64, t1Count.Int64, err
 }
 
+// stateMachines are the state machines startStateMachine starts, and so the
+// values process_config.state_machine_name may take.
+var stateMachines = []string{"cpipesSM", "cpipesNativeSM", "reportsSM"}
+
+// removedStateMachines were removed in release 3.1.0, and a process row of an
+// older workspace may still name one.
+var removedStateMachines = []string{"serverSM", "serverv2SM", "loaderSM"}
+
+// checkStateMachineName refuses a state machine name that is not one of
+// stateMachines, naming the process and the value.
+func checkStateMachineName(processName, stateMachineName string) error {
+	if slices.Contains(stateMachines, stateMachineName) {
+		return nil
+	}
+	why := "JetStore has no such state machine"
+	if slices.Contains(removedStateMachines, stateMachineName) {
+		why = "that state machine was removed in release 3.1.0"
+	}
+	return fmt.Errorf("error: process %q has state_machine_name %q in process_config, and %s; "+
+		"the pipeline is not started (state_machine_name must be one of %s)",
+		processName, stateMachineName, why, strings.Join(stateMachines, ", "))
+}
+
+// devModeCodes are what a workstation run (runPipelineLocally) does for a
+// process, and so the values process_config.devmode_code may take there: run
+// the pipeline, run it and then its reports, or run the reports only.
+var devModeCodes = []string{"run_cpipes_only", "run_cpipes_reports", "run_reports_only"}
+
+// removedDevModeCodes ran the server path, removed in release 3.1.0 with its
+// state machines; a process row of an older workspace may still hold one, or
+// have taken run_server_reports, the column's default until 2026-11-29.
+var removedDevModeCodes = []string{"run_server_only", "run_server_reports"}
+
+// checkDevModeCode refuses a devmode code that is not one of devModeCodes,
+// naming the process and the value. Only a workstation reads the code; a
+// deployment starts the process's state machine whatever it holds.
+func checkDevModeCode(processName, devModeCode string) error {
+	if slices.Contains(devModeCodes, devModeCode) {
+		return nil
+	}
+	why := "a workstation run has no such code"
+	if slices.Contains(removedDevModeCodes, devModeCode) {
+		why = "that code ran the server path, removed in release 3.1.0"
+	}
+	return fmt.Errorf("error: process %q has devmode_code %q in process_config, and %s; "+
+		"the pipeline is not run (devmode_code must be one of %s)",
+		processName, devModeCode, why, strings.Join(devModeCodes, ", "))
+}
+
 func (ctx *DataTableContext) startPipeline(devModeCode string, task *PendingTask, results *map[string]any) error {
 	if ctx.DevMode {
 		return ctx.runPipelineLocally(devModeCode, task, results)
@@ -715,8 +834,12 @@ func (ctx *DataTableContext) startStateMachine(task *PendingTask) error {
 			},
 		}
 	default:
-		log.Printf("error: unknown stateMachineName: %s", task.StateMachineName)
-		err = fmt.Errorf("error: unknown stateMachineName: %s", task.StateMachineName)
+		// A pending task's process row may have changed since the run was queued.
+		err = checkStateMachineName(task.ProcessName, task.StateMachineName)
+		if err == nil {
+			err = fmt.Errorf("error: state machine %q of process %q has no start", task.StateMachineName, task.ProcessName)
+		}
+		log.Println(err)
 		return err
 	}
 
@@ -736,6 +859,14 @@ func (ctx *DataTableContext) startStateMachine(task *PendingTask) error {
 func (ctx *DataTableContext) runPipelineLocally(devModeCode string, task *PendingTask, results *map[string]any) error {
 
 	var err error
+
+	// The start refuses any other code before the run is written
+	// (InsertPipelineExecutionStatus); this keeps another caller from marking a
+	// run completed having run nothing.
+	if err = checkDevModeCode(task.ProcessName, devModeCode); err != nil {
+		log.Println(err)
+		return err
+	}
 
 	// Guard against option-style argument injection before building command args.
 	if err = task.validateForCommand(); err != nil {
@@ -763,44 +894,29 @@ func (ctx *DataTableContext) runPipelineLocally(devModeCode string, task *Pendin
 		CpipesMode:     true,
 		CpipesEnv:      ctx.CpipesEnv,
 	}
-	if devModeCode == "run_server_only" || devModeCode == "run_server_reports" ||
-		devModeCode == "run_cpipes_only" || devModeCode == "run_cpipes_reports" {
-		// DevMode: Lock session id & register run on last shard (unless error)
-		// loop over every chard to exec in succession
-		var lable string
-		var cmd *exec.Cmd
-		switch devModeCode {
-
-		case "run_cpipes_only", "run_cpipes_reports":
-			// State Machine input for new cpipesSM all-in-one
-			// Using the local test driver
-			cpipesArgs := []string{
-				"-pipeline_execution_key", peKey,
-				"-file_key", task.MainInputFileKey.String,
-				"-session_id", task.SessionId,
-			}
-			// Sanitize the arguments to prevent injection of options/flags
-			cpipesArgs = utils.SanitizeArgs(cpipesArgs)
-			log.Printf("Run local cpipes driver: %s", cpipesArgs)
-			lable = "CPIPES"
-			cmd = exec.Command(utils.JetsBinPath("local_test_driver"), cpipesArgs...)
-			cmd.Env = append(os.Environ(),
-				fmt.Sprintf("WORKSPACE=%s", workspaceName),
-				"JETSTORE_DEV_MODE=1", "USING_SSH_TUNNEL=1",
-			)
-			cmd.Stdout = &buf
-			cmd.Stderr = &buf
-			log.Printf("Executing cpipes command '%v'", cpipesArgs)
-			err = cmd.Run()
-			(*results)["log"] = buf.String()
-
-		default:
-			log.Printf("error: unknown devModeCode: %s", devModeCode)
-			err = fmt.Errorf("error: unknown devModeCode: %s", devModeCode)
-			return err
+	if devModeCode == "run_cpipes_only" || devModeCode == "run_cpipes_reports" {
+		// The pipeline, all its steps in succession, by the local test driver
+		cpipesArgs := []string{
+			"-pipeline_execution_key", peKey,
+			"-file_key", task.MainInputFileKey.String,
+			"-session_id", task.SessionId,
 		}
+		// Sanitize the arguments to prevent injection of options/flags
+		cpipesArgs = utils.SanitizeArgs(cpipesArgs)
+		log.Printf("Run local cpipes driver: %s", cpipesArgs)
+		lable := "CPIPES"
+		cmd := exec.Command(utils.JetsBinPath("local_test_driver"), cpipesArgs...)
+		cmd.Env = append(os.Environ(),
+			fmt.Sprintf("WORKSPACE=%s", workspaceName),
+			"JETSTORE_DEV_MODE=1", "USING_SSH_TUNNEL=1",
+		)
+		cmd.Stdout = &buf
+		cmd.Stderr = &buf
+		log.Printf("Executing cpipes command '%v'", cpipesArgs)
+		err = cmd.Run()
+		(*results)["log"] = buf.String()
 		if err != nil {
-			log.Printf("while executing server command: %v", err)
+			log.Printf("while executing the local cpipes driver: %v", err)
 			log.Println("=*=*=*=*=*=*=*=*=*=*=*=*=*=*")
 			log.Printf("%s CAPTURED OUTPUT BEGIN", lable)
 			log.Println("=*=*=*=*=*=*=*=*=*=*=*=*=*=*")
@@ -900,10 +1016,19 @@ func (ctx *DataTableContext) startLoader(dataTableAction *DataTableAction, irow 
 	var originDomainKeys []string
 	var originSchemaProviderJson string
 	var icJson, icPosCsv, inputFormatDataJson, scSchemaProviderJson sql.NullString
+	// The file's live registration: a file whose session was deleted (its
+	// registration marked) is not loaded.
+	live, err := inputregistry.LiveRelation(context.Background(), ctx.Dbpool)
+	if err != nil {
+		log.Printf("While getting the live input_registry relation: %v", err)
+		httpStatus = http.StatusInternalServerError
+		err = errors.New("error while reading from input_registry table")
+		return
+	}
 	stmt := `
 		SELECT sp.key, year, month, day, sc.input_format, sc.domain_keys, ir.schema_provider_json,
 					sc.input_columns_json, sc.input_columns_positions_csv, sc.input_format_data_json, sc.schema_provider_json
-		FROM  jetsapi.input_registry ir, jetsapi.source_period sp, jetsapi.source_config sc
+		FROM  ` + live + ` ir, jetsapi.source_period sp, jetsapi.source_config sc
 		WHERE ir.file_key = $1 
 		  AND ir.session_id = $2
 			AND sp.key = ir.source_period_key
@@ -1060,23 +1185,7 @@ func (ctx *DataTableContext) RegisterSchemaEvent(dbpool *pgxpool.Pool, schemaEve
 	}
 
 	// Prepare the register key request
-	year := 1970
-	month := 1
-	day := 1
-	fdate, ok := schemaInfo["file_date"].(string)
-	if !ok {
-		fdate = ""
-	}
-	if len(fdate) > 0 {
-		d, err := rdf.ParseDate(fdate)
-		if err != nil {
-			log.Printf("Schema has invalid FileDate, ignoring")
-		} else {
-			year = d.Year()
-			month = int(d.Month())
-			day = d.Day()
-		}
-	}
+	year, month, day := schemaEventDate(schemaEvent.FileDate, schemaEvent.FileKey)
 	schemaInfo["year"] = year
 	schemaInfo["month"] = month
 	schemaInfo["day"] = day
@@ -1114,6 +1223,30 @@ func (ctx *DataTableContext) RegisterSchemaEvent(dbpool *pgxpool.Pool, schemaEve
 			schemaInfo["client"], schemaInfo["vendor"], schemaInfo["object_type"], schemaInfo["file_key"], reason)
 	}
 	return nil
+}
+
+// schemaEventDate is the date a schema event registers under, its source period:
+// its file_date; else, when that is absent or does not parse, the date its file
+// key carries as year=, month= and day= (utils.FileKeyDate); else 1970-01-01. A
+// file_date that does not parse is logged with its value, and so is a fallback to
+// 1970 when the event gave a date in either place and neither could be read.
+func schemaEventDate(fileDate, fileKey string) (year, month, day int) {
+	if fileDate != "" {
+		d, err := rdf.ParseDate(fileDate)
+		if err == nil {
+			return d.Year(), int(d.Month()), d.Day()
+		}
+		log.Printf("Schema event for file key %q has a file_date that does not parse, %q: %v; using the date of its file key",
+			fileKey, fileDate, err)
+	}
+	if d, ok := utils.FileKeyDate(fileKey); ok {
+		return d.Year(), int(d.Month()), d.Day()
+	}
+	if fileDate != "" || utils.FileKeyCarries(fileKey, "year") {
+		log.Printf("Schema event for file key %q has no usable file_date and its file key carries no valid date; registering it under 1970-01-01",
+			fileKey)
+	}
+	return 1970, 1, 1
 }
 
 // NewPipelineCoordinatorMapSchemaInfo creates the schema info for a pipeline coordinator map register schema event,
@@ -1177,11 +1310,19 @@ func (ctx *DataTableContext) ProcessCoordinatorMapRegisterSchemaEvent(dbpool *pg
 			return fmt.Errorf("coordinator map %s: step %d: %v", requestId, i+1, err)
 		}
 	}
-	// The schema's default for status is 'in-progress'; this has always written
-	// 'in_progress', and only 'failed' is ever compared.
-	stmt := `INSERT INTO jetsapi.pipeline_coordinator_map (request_id, status, nbr_tasks, schema_provider_json) VALUES ($1, 'in_progress', $2, $3)`
-	_, err := dbpool.Exec(context.Background(), stmt, requestId, len(coordinatedPipesMap), postMapEventJson)
+	// The map is 'registering' until every step is registered, so that its post
+	// map pipeline does not start while a step is still to register, however
+	// fast the runs of the steps before it finish (startPostMapWhenDone). The
+	// schema's default for status is 'registering' since release 4.1.25; it was
+	// 'in-progress', which nothing writes, and update_db leaves an existing
+	// column's default as it is, so every writer names the status.
+	stmt := `INSERT INTO jetsapi.pipeline_coordinator_map (request_id, status, nbr_tasks, schema_provider_json) VALUES ($1, 'registering', 0, $2)`
+	_, err := dbpool.Exec(context.Background(), stmt, requestId, postMapEventJson)
 	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && pgErr.Code == "23505" { // unique_violation, on request_id
+			return requestIdInUseError(dbpool, requestId)
+		}
 		return fmt.Errorf("while inserting into pipeline_coordinator_map: %v", err)
 	}
 
@@ -1202,15 +1343,70 @@ func (ctx *DataTableContext) ProcessCoordinatorMapRegisterSchemaEvent(dbpool *pg
 				CpipesEnv:                step.Env,
 				NotifyApiGatewayOverride: step.NotifyApiGatewayOverride,
 			}
-			if ferr := failPipelineCoordinatorMap(dbpool, requestId, notice.SessionId, "in_progress",
-				postMapEventJson, notice); ferr != nil {
+			failed := &SchemaProviderShort{
+				NotifyApiGatewayOverride:         step.NotifyApiGatewayOverride,
+				RequestID:                        requestId,
+				NotificationTemplatesOverrides:   step.NotificationTemplatesOverrides,
+				NotificationRoutingOverridesJson: step.NotificationRoutingOverridesJson,
+			}
+			if ferr := failPipelineCoordinatorMap(dbpool, requestId, notice.SessionId,
+				postMapEventJson, failed, notice, false); ferr != nil {
 				log.Printf("while failing coordinator map %s: %v", requestId, ferr)
 			}
 			return err
 		}
 	}
 
-	return nil
+	// Every step is registered: record how many runs they started, open the map
+	// to its runs, and start the post map pipeline if they have all finished
+	// already, or if the steps started none. A map a run failed meanwhile is
+	// failed and stays so.
+	runs, err := mapRuns(dbpool, requestId)
+	if err != nil {
+		return err
+	}
+	_, err = dbpool.Exec(context.Background(),
+		`UPDATE jetsapi.pipeline_coordinator_map SET status = 'in_progress', nbr_tasks = $2
+		 WHERE request_id = $1 AND status = 'registering'`, requestId, len(runs))
+	if err != nil {
+		return fmt.Errorf("coordinator map %s: while opening it to its runs: %v", requestId, err)
+	}
+	log.Printf("coordinator map %s: %d steps registered, starting %d runs", requestId, len(coordinatedPipesMap), len(runs))
+	return startPostMapWhenDone(dbpool, requestId, "")
+}
+
+// requestIdInUseError is the error of a coordinator map registered with the
+// request id of a map whose row is still there: pipeline_coordinator_map is
+// keyed on request_id, and the runs of a map are found by it, so one request id
+// names one map. Its row stays while anything of the map is left (an item, a
+// live registration naming the request id, a run pending or submitted), and a
+// map nothing refers to any more stays until the session purge deletes it,
+// RETENTION_DAYS after it was registered (sessionpurge, PurgeUnreferencedRequests).
+// The error names the request id, the existing map's status and, when the
+// schema has it, when it was registered.
+func requestIdInUseError(dbpool *pgxpool.Pool, requestId string) error {
+	var status string
+	var createdAt *time.Time
+	err := dbpool.QueryRow(context.Background(),
+		`SELECT status, created_at FROM jetsapi.pipeline_coordinator_map WHERE request_id = $1`,
+		requestId).Scan(&status, &createdAt)
+	if err != nil {
+		// A schema before release 4.1.26 has no created_at.
+		err = dbpool.QueryRow(context.Background(),
+			`SELECT status FROM jetsapi.pipeline_coordinator_map WHERE request_id = $1`, requestId).Scan(&status)
+	}
+	existing := "a coordinator map with this request_id is already registered"
+	if err == nil {
+		existing = fmt.Sprintf("a coordinator map with this request_id is already registered (status %s", status)
+		if createdAt != nil {
+			existing += ", registered " + createdAt.UTC().Format(time.RFC3339)
+		}
+		existing += ")"
+	}
+	return fmt.Errorf("coordinator map request_id %q cannot be used: %s. A request_id names one map: "+
+		"its row is kept while a run, an item or a live registration of the map is left, and a map nothing "+
+		"refers to any more is deleted by the session purge RETENTION_DAYS after it was registered. "+
+		"Register the map with a new request_id", requestId, existing)
 }
 
 // checkCoordinatedStep is what a coordinator map's step needs to register, checked

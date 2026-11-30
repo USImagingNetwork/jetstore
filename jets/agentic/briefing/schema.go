@@ -105,12 +105,12 @@ type Schema struct {
 	Version string `json:"version,omitempty"`
 	// Response is the fielded briefing's own shape, as the json schema the
 	// inference operator passes to the model as `response_format`
-	// (`ResponseFormat`, `jets/compute_pipes/pipes_model.go:1290`). It is
+	// (`ResponseFormat`, `jets/compute_pipes/pipes_model.go`). It is
 	// optional and declaring it is what turns the runtime closure into a
 	// property of the briefing rather than of a run - see Cover.
 	//
-	// **It lives here rather than only in the pipeline config because the two
-	// halves of gap 18 are one document.** A provenance schema that does not
+	// **It lives here rather than only in the pipeline config because the
+	// response shape and the provenance rules are one document.** A provenance schema that does not
 	// know what fields the briefing has can only wait for one to arrive.
 	Response json.RawMessage `json:"response_format,omitempty"`
 	// Disclaimer is the intended-use notice, declared here and populated by
@@ -124,7 +124,7 @@ type Schema struct {
 //
 // It returns wsvalidate.Finding rather than this package's Finding, because a
 // schema **is** a file and that is the type the repository's save path already
-// speaks (`Validator`, `jets/wsvalidate/wsvalidate.go:66`). Whether it gets a
+// speaks (`Validator`, `jets/wsvalidate/wsvalidate.go`). Whether it gets a
 // suffix row in the per-suffix validator table is decided once the
 // schema has a home and a suffix; this signature is what makes that a row rather
 // than a rewrite.

@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -15,6 +16,7 @@ import (
 	"github.com/artisoft-io/jetstore/jets/datatable/wsfile"
 	"github.com/artisoft-io/jetstore/jets/dbutils"
 	"github.com/artisoft-io/jetstore/jets/run_reports/tarextract"
+	"github.com/artisoft-io/jetstore/jets/runbook"
 	"github.com/artisoft-io/jetstore/jets/utils"
 	workspace_assets "github.com/artisoft-io/jetstore/jets/workspace_assets"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -81,17 +83,41 @@ func WorkspaceControlFilePath() string {
 // without this one edited README would make every start on a new image
 // compile the workspace instead of taking the image's.
 //
+// **Nor do the runbooks, since 2026-11-27** (runbook.Dir): a runbook and its
+// steps' SQL are read from the workspace when a run starts, and the compile
+// neither reads them nor archives them (workspaceArchivePaths). So a runbook
+// saved or added in the IDE, an override like any other, made every start on a
+// new image compile the workspace for nothing.
+//
+// The other directories no compile reads into workspace.db stay in: reports/ and
+// pipes_config/ are archived into reports.tgz and workspace.tgz, provenance/
+// into workspace.tgz, and user_flows/ and table_configs/ are validated by the
+// compile (validateWorkspaceAssets), which is the gate that refuses an invalid document
+// before it is deployed. process_config/'s SQL is read by update_db, not here,
+// and is kept in on the safe side.
+//
 // Its one consumer is the apiserver's start-up on a new image (server.go,
 // checkWorkspaceVersion): an override that requires a compile makes it compile
 // the workspace under a version of its own instead of taking the image's
 // compiled workspace (startupCompileVersion). The compressed and compiled files
 // (.tgz, .db) are decided before this is asked.
 func overrideRequiresCompile(fileName string) bool {
-	return !wsfile.InDir(fileName, wsfile.WritableMarkdownDir) && !wsfile.IsRootReadme(fileName)
+	for _, dir := range uncompiledDirs {
+		if wsfile.InDir(fileName, dir) {
+			return false
+		}
+	}
+	return !wsfile.IsRootReadme(fileName)
 }
 
+// uncompiledDirs are the workspace directories whose files no compile reads or
+// archives, so that an override of one requires no compile at a start
+// (overrideRequiresCompile).
+var uncompiledDirs = []string{wsfile.WritableMarkdownDir, runbook.Dir}
+
 // Function to pull override workspace files from databse to the
-// container workspace (local copy).
+// container workspace (local copy). A row recording a file deleted in the IDE
+// (wsfile.IsDeletion) removes the file instead, since release 4.1.26.
 // Need this when:
 //   - starting a task requiring local workspace (e.g. run_report to get latest report definition)
 //   - starting apiserver to get latest override files (e.g. lookup csv files) to compile workspace
@@ -140,6 +166,23 @@ func SyncWorkspaceFiles(dbpool *pgxpool.Pool, workspaceName, contentType string,
 			localFileName, err := resolveWorkspacePath(baseDir, fo.FileName)
 			if err != nil {
 				return false, err
+			}
+			// A file deleted in the IDE is removed, not written (since release
+			// 4.1.26, wsfile.DeletedStatus): the image may carry it, and the row's
+			// content is only there for an older image to put the file back as it
+			// was. Until then a delete was an empty override, written back here
+			// as an empty file at every start.
+			if wsfile.IsDeletion(fo.Status) {
+				if err = os.Remove(localFileName); err != nil && !errors.Is(err, fs.ErrNotExist) {
+					return false, fmt.Errorf("while removing %s, deleted in the workspace IDE: %v", fo.FileName, err)
+				}
+				if overrideRequiresCompile(fo.FileName) {
+					log.Printf("*** compilation required due to the deletion of file %s", fo.FileName)
+					compilationRequired = true
+				} else {
+					log.Printf("deletion of file %s requires no compilation", fo.FileName)
+				}
+				continue
 			}
 			// create workspace.tgz file and dir structure
 			fileDir := filepath.Dir(localFileName)
@@ -293,10 +336,10 @@ func ensureLocalRepoSeeded(skipTopLevel ...string) error {
 // **The exclusions are the caller's, not this function's**, for the same reason
 // the content types are — and `run_reports` needs `lookups/` for a stronger
 // reason than this comment first gave. It does sync them to S3
-// (`run_reports/delegate/run_reports.go:287`), but it also **recompiles the
-// workspace** immediately after, unless `SkipCompileWorkspace` is set (`:293`),
+// (`RunReports`, `run_reports/delegate/run_reports.go`), but it also **recompiles the
+// workspace** immediately after, unless `SkipCompileWorkspace` is set,
 // and the compile is what actually consumes the CSVs:
-// `buildLookupDb` opens each one (`lookup_tables.go:124`) to rebuild
+// `buildLookupDb` opens each one (`lookup_tables.go`) to rebuild
 // `lookup.db`, and a compile that skips the rebuild still hashes each one to
 // decide that it may (`lookupDbFingerprint`). So a report that updates a lookup table needs the source
 // present, not merely copied onward. A list baked in here would be right for one
@@ -304,8 +347,9 @@ func ensureLocalRepoSeeded(skipTopLevel ...string) error {
 //
 // **And that is why the compute-pipes exclusion is safe rather than merely
 // untested.** The three callers of `CompileWorkspace` are the apiserver
-// (`datatable/workspace_helper_functions.go:92`, `apiserver/server.go`),
-// `run_reports` (`:295`) and the build-time CLI (`cmds/compile_workspace`).
+// (`compileWorkspaceAction`, `datatable/workspace_helper_functions.go`, and
+// `checkWorkspaceVersion`, `apiserver/server.go`), `run_reports` (`RunReports`)
+// and the build-time CLI (`cmds/compile_workspace`).
 // **`jets/compute_pipes` does not contain one**, so nothing on that path can
 // ever need the CSVs to rebuild anything.
 //
@@ -534,7 +578,7 @@ func UpdateWorkspaceVersionDb(dbpool *pgxpool.Pool, workspaceName, version strin
 			// about the agentic layer rather than about a screen.** `rca.mapping`
 			// classifies `CauseTransformationDefect` as `Coarse` rather than `None`
 			// partly on the strength of a run resolving to a workspace commit
-			// (`CauseTransformationDefect`, `jets/agentic/rca/mapping.go:128`). In a
+			// (`CauseTransformationDefect`, `jets/agentic/rca/mapping.go`). In a
 			// deployment with no repository this column would otherwise be null on
 			// each row this function writes -- not stale, not unreliable, absent --
 			// and a triage classification would be weakened by a deployment choice
@@ -554,7 +598,7 @@ func UpdateWorkspaceVersionDb(dbpool *pgxpool.Pool, workspaceName, version strin
 			// names the commit the *image* was built from, which is the commit the
 			// workspace tree is at only while the tree arrives inside the image --
 			// true of the recursive copy cbooter makes
-			// (`jets/cmds/cbooter/main.go:129`), and not a property this function
+			// (`main`, `jets/cmds/cbooter/main.go`), and not a property this function
 			// can check. So it records a sha or a null and claims nothing further
 			// about provenance.
 			//

@@ -9,7 +9,10 @@
 //     refused and stays queued;
 //   - otherwise its rows are deleted from every domain table registered in
 //     input_registry, from the fixed jetsapi tables and from the pipeline
-//     coordinator tables; its pipeline_execution_status rows are copied, key
+//     coordinator tables, except its input_registry rows, which are marked
+//     deleted (deleted_at) and kept where the table has that column, so a run
+//     that read the session still resolves its input; its
+//     pipeline_execution_status rows are copied, key
 //     included, to pipeline_execution_status_archive and deleted; its
 //     session_registry row is deleted last; and its deletion row is marked done;
 //   - any error rolls the whole session back, so no session is half deleted, and
@@ -23,6 +26,12 @@
 // ExecuteRequests is the dry run: the same work on requests held in memory, every
 // transaction rolled back. PurgeArchive and PurgeTombstones remove archived runs
 // and done deletion rows by age.
+//
+// PurgeTableData is the second, shorter clock: it deletes a registered session's
+// rows from the domain tables and process_errors only, keeps everything else,
+// and marks session_registry.table_data_purged_at so the session is done once.
+// It holds a session whose claim rows the agentic layer has not yet summarised
+// (claimSetHold), never past the session deletion's own clock.
 package sessionpurge
 
 import (
@@ -33,6 +42,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/artisoft-io/jetstore/jets/inputregistry"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -44,7 +54,8 @@ const (
 	// ReasonRetention: the session is older than the site's retention.
 	ReasonRetention Reason = "retention"
 	// ReasonOrphan: rows carry the session id and the session was never
-	// registered, or its registration is gone.
+	// registered, or its registration is gone. A registration marked deleted
+	// is no row of the session's: a deleted session is not an orphan.
 	ReasonOrphan Reason = "orphan"
 	// ReasonUser: a user deleted the session.
 	ReasonUser Reason = "user"
@@ -175,10 +186,15 @@ func RetentionCandidates(ctx context.Context, db *pgxpool.Pool, before time.Time
 	// before is cast to timestamptz because last_update is a timestamp without
 	// time zone, and pgx would otherwise encode it by its wall clock in its own
 	// location.
-	return readRequests(ctx, db, `SELECT session_id, client, source_type, month_period, $2::text, $3::text
+	//
+	// A session registered with no client, as a job's failure that serves no
+	// client is (datatable.RecordJobFailure), gets ClientUnknown, as an orphan
+	// does: a request with no client is refused, and would stop the whole run.
+	return readRequests(ctx, db, `SELECT session_id, coalesce(nullif(client, ''), $4), source_type, month_period,
+			$2::text, $3::text
 		FROM jetsapi.session_registry
 		WHERE last_update <= $1::timestamptz
-		ORDER BY session_id`, before, ReasonRetention, RequestedByPurge)
+		ORDER BY session_id`, before, ReasonRetention, RequestedByPurge, ClientUnknown)
 }
 
 // ClientUnknown is the client of an orphan found only in tables that carry no
@@ -186,23 +202,30 @@ func RetentionCandidates(ctx context.Context, db *pgxpool.Pool, before time.Time
 const ClientUnknown = "(unknown)"
 
 // orphanSourceTables are the jetsapi tables OrphanCandidates reads session ids
-// from: every table the executor deletes from by session_id, session_registry
-// aside. The order ranks them as sources of an orphan's client and source period:
-// input_registry first, then pipeline_execution_status, then the rest.
-func orphanSourceTables() []string {
-	out := []string{"input_registry", "pipeline_execution_status"}
+// from, with the column holding them: every table the executor deletes from,
+// session_registry aside. The order ranks them as sources of an orphan's client
+// and source period: input_registry first, then pipeline_execution_status, then
+// the rest.
+func orphanSourceTables() []fixedTable {
+	out := []fixedTable{{"input_registry", "session_id"}, {"pipeline_execution_status", "session_id"}}
 	for _, t := range fixedTables {
-		if t != "input_registry" {
+		if t.name != "input_registry" {
 			out = append(out, t)
 		}
 	}
-	return append(out, "pipeline_coordinator_map_items", "pipeline_coordinator_lock")
+	return append(out, fixedTable{"pipeline_coordinator_map_items", "session_id"},
+		fixedTable{"pipeline_coordinator_lock", "session_id"})
 }
 
 // OrphanCandidates reads, without writing, the session ids found in any jetsapi
 // table the executor deletes from (orphanSourceTables) that are in neither
 // session_registry nor session_deletion, and whose age is on or before before, by
 // session id.
+//
+// input_registry is read through its live rows (inputregistry.LiveRelation): a
+// deleted session's registrations are marked and kept, and once its
+// session_deletion row ages out (PurgeTombstones) they would otherwise make it
+// an orphan, queued and deleted again on every tombstone period.
 //
 // A session's age is the latest last_update among its rows in the tables that
 // have one. Failing that, when the id is all digits, it is the time the id
@@ -216,10 +239,14 @@ func orphanSourceTables() []string {
 // client gets ClientUnknown.
 func OrphanCandidates(ctx context.Context, db *pgxpool.Pool, before time.Time) ([]Request, error) {
 	sources := orphanSourceTables()
+	names := make([]string, len(sources))
+	for i := range sources {
+		names[i] = sources[i].name
+	}
 	rows, err := db.Query(ctx, `SELECT table_name, array_agg(column_name::text)
 		FROM information_schema.columns
 		WHERE table_schema = 'jetsapi' AND table_name = ANY($1::text[])
-		GROUP BY table_name`, sources)
+		GROUP BY table_name`, names)
 	if err != nil {
 		return nil, fmt.Errorf("while reading the columns of the session tables: %w", err)
 	}
@@ -241,13 +268,18 @@ func OrphanCandidates(ctx context.Context, db *pgxpool.Pool, before time.Time) (
 		return nil, err
 	}
 
+	live, err := inputregistry.LiveRelation(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+
 	// One aggregate per table, so a large table is reduced to its sessions before
 	// the union.
 	var parts []string
-	for rank, table := range sources {
-		cols := columns[table]
-		if !cols["session_id"] {
-			continue // not migrated yet, or no session_id: nothing to read
+	for rank, source := range sources {
+		table, cols := source.name, columns[source.name]
+		if !cols[source.column] {
+			continue // not migrated yet, or no session column: nothing to read
 		}
 		pick := func(col, agg, null string) string {
 			if cols[col] {
@@ -260,11 +292,22 @@ func OrphanCandidates(ctx context.Context, db *pgxpool.Pool, before time.Time) (
 			sourceType = `CASE WHEN bool_or(source_type = 'file') THEN 'file'
 				WHEN bool_or(source_type = 'domain_table') THEN 'domain_table' ELSE min(source_type) END`
 		}
-		parts = append(parts, fmt.Sprintf(`SELECT session_id, %s AS last_update, %s AS client, %s AS source_type,
+		col := pgx.Identifier{source.column}.Sanitize()
+		from := pgx.Identifier{"jetsapi", table}.Sanitize()
+		if table == "input_registry" {
+			// The live rows. The view has every column of the table but
+			// deleted_at, so the columns read above hold for it.
+			from = live
+		}
+		// A row with no session is no session's: s3_object_event's session_id is
+		// null until its registration reserves one, and stays null for an event
+		// that registers nothing. Grouped in, the nulls would make one candidate
+		// with no id, which no age excludes, and fail the read.
+		parts = append(parts, fmt.Sprintf(`SELECT %s AS session_id, %s AS last_update, %s AS client, %s AS source_type,
 				%s AS source_period_key, %d AS rank
-			FROM %s GROUP BY session_id`,
-			pick("last_update", "max", "NULL::timestamp"), pick("client", "min", "NULL::text"), sourceType,
-			pick("source_period_key", "min", "NULL::int"), rank, pgx.Identifier{"jetsapi", table}.Sanitize()))
+			FROM %s WHERE %s IS NOT NULL GROUP BY %s`,
+			col, pick("last_update", "max", "NULL::timestamp"), pick("client", "min", "NULL::text"), sourceType,
+			pick("source_period_key", "min", "NULL::int"), rank, from, col, col))
 	}
 	if len(parts) == 0 {
 		return nil, nil
@@ -373,7 +416,11 @@ func readRequests(ctx context.Context, db *pgxpool.Pool, stmt string, args ...an
 // PurgeArchive deletes archived runs whose own last_update is on or before
 // before, so an archived run is kept as long as it would have been in the live
 // table, whenever its session was deleted.
-func PurgeArchive(ctx context.Context, db *pgxpool.Pool, before time.Time) (int64, error) {
+//
+// db is a pool or a transaction: a dry run purges the archive in the
+// transaction it rolls back, before PurgeMarkedRegistrations, so that it counts
+// the marked registrations a real run frees.
+func PurgeArchive(ctx context.Context, db Querier, before time.Time) (int64, error) {
 	tag, err := db.Exec(ctx, `DELETE FROM jetsapi.pipeline_execution_status_archive
 		WHERE last_update <= $1::timestamptz`, before)
 	if err != nil {

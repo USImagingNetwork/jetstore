@@ -111,6 +111,12 @@
   margin: 0;
 }
 
+/* A file key is long and has no spaces; one per line, broken anywhere. */
+.incident-file-key {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
 .locus-meaning {
   margin: 4px 0 0;
 }
@@ -211,4 +217,48 @@
 .transition-rationale {
   margin: 0.25rem 0 0;
   white-space: pre-wrap;
+}
+
+/* A feed incident's summary: the template's paragraphs, set as prose above the
+   record they summarise. */
+.feed-summary {
+  border-left: 3px solid var(--rule);
+  padding: 0.25rem 0 0.25rem 0.9rem;
+  margin-bottom: 1rem;
+}
+.feed-summary p {
+  margin: 0.4rem 0;
+  max-width: 72ch;
+}
+
+/* A feed incident's condition: the deliveries it stands for, read live. */
+.incident-condition {
+  margin-bottom: 1rem;
+}
+.incident-condition p {
+  margin: 0.4rem 0;
+  max-width: 72ch;
+}
+.condition-deliveries td code {
+  word-break: break-all;
+}
+
+/* The list's search by session. */
+.incident-search {
+  display: flex;
+  gap: 0.4rem;
+  align-items: center;
+}
+
+/* An error code: a fixed string from a rule or an operator, set in the code face
+   so it reads as an identifier rather than as a message. */
+.incident-code {
+  font-family: var(--mono);
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+.incident-list-code {
+  display: block;
+  margin-top: 4px;
 }

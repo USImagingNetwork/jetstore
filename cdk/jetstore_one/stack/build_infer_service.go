@@ -67,13 +67,13 @@ func (jsComp *JetStoreStackComponents) BuildInferService(scope constructs.Constr
 
 	jsComp.EcsInferService = awsecs.NewEc2Service(stack, jsii.String("jetstore-infer-service"), &awsecs.Ec2ServiceProps{
 		Cluster:        jsComp.EcsCluster,
-		ServiceName:    jsii.String("jetstore-infer-service"),
+		ServiceName:    jsii.String(InferServiceName),
 		TaskDefinition: jsComp.InferTaskDefinition,
 		VpcSubnets:     jsComp.PrivateSubnetSelection,
 		AssignPublicIp: jsii.Bool(false),
-		// Deliberately nil unless INFER_DESIRED_COUNT is set, so that deploying the stack
-		// leaves the service at whatever scale it is already running. See InferDesiredCount.
-		DesiredCount: jsComp.InferDesiredCount(),
+		// 0 when the service is new, left out when the stack already holds it, so that a
+		// deploy neither starts nor stops the infer server. See InferDesiredCount.
+		DesiredCount: InferDesiredCount(stack),
 		SecurityGroups: &[]awsec2.ISecurityGroup{
 			jsComp.VpcEndpointsSg,
 			// jsComp.RdsAccessSg,
@@ -198,7 +198,7 @@ func (jsComp *JetStoreStackComponents) inferContainerEnvironment() *map[string]*
 		env["OLLAMA_CONTEXT_LENGTH"] = jsii.String(jsComp.InferEnvOrDefault("OLLAMA_CONTEXT_LENGTH", "98304"))
 
 	case InferBackendVllm:
-		// The second arm (item 15b). vLLM is started by cbooter, as jsuser and as a direct
+		// The second arm. vLLM is started by cbooter, as jsuser and as a direct
 		// child, exactly as Ollama is; what differs is that its bind address and its tuning
 		// are command-line arguments rather than environment the server reads for itself, so
 		// these variables are read by cbooter and translated (jets/cmds/cbooter/main.go,

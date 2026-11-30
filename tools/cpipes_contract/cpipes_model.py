@@ -8,9 +8,15 @@ audit/Go-binding record, regenerated FROM this file:
     python -m cpipes_contract reflect          # sync the matrix claim columns
     python -m cpipes_contract reflect --check  # the divergence guard (CI)
 
-The `generate` command is the bootstrap projection that first produced this
-file from the reviewed matrix - running it again OVERWRITES edits made
-here. Engine-applied defaults are noted in the descriptions and deliberately
+`generate` emits this file from the matrix, and carries over from it the
+regions marked `# >>> hand-written` (code the matrix has no column for).
+`generate --check` (and tests_generate.py) fail when this file is not what it
+emits, so an edit here is reflected into the matrix before it is committed:
+
+    python -m cpipes_contract reflect           # the edit, into the matrix
+    python -m cpipes_contract generate --check  # the matrix still emits this file
+
+Engine-applied defaults are noted in the descriptions and deliberately
 NOT materialised as Pydantic defaults, so a dumped document stays minimal and
 the wire format unchanged.
 """
@@ -165,6 +171,12 @@ class ChannelSpec(_Base):
     same_columns_as_input: bool | None = Field(default=None, description="Use the same columns as the input channel.")
 
 
+class ClaimSetSummarySpec(_Base):
+    """Configuration of the claim_set_summary operator: partial, on every node of a step whose input is sharded by member, or merge, on the one node of a later step that reads the partials."""
+    comment: str | None = Field(default=None, description="Free text for the reader; ignored by JetStore.")
+    mode: Literal["partial", "merge"] = Field(description="partial summarises the node's records and emits one partial record; merge adds every partial of the run and writes the delivery's summary row.")
+
+
 class ClusterShardingInfo(_Base):
     """Pipeline configuration for worker nodes - internal to JetStore"""
     max_nbr_partitions: int | None = Field(default=None, description="Cap on the number of partitions.")
@@ -198,7 +210,7 @@ class ClusterSpec(_Base):
     default_shard_size_by: float | None = Field(default=None, description="[DefaultShardSizeBy] is the default value (in bytes) when not specified at ClusterShardingSpec level.")
     default_shard_size_mb: float | None = Field(default=None, description="[DefaultShardSizeMb] is the default value (in MB) when not specified at ClusterShardingSpec level.")
     is_debug_mode: bool | None = Field(default=None, description="Log trace info.")
-    kill_switch_min: int | None = Field(default=None, description="Abort the pipeline after this many minutes.")
+    kill_switch_min: int | None = Field(default=None, description="Minutes a node running on a Lambda may read its input, counted from the start of its invocation; past it the node stops reading, records its shard interrupted and the run fails. Checked per row only while reading, so leave a margin below the 15-minute Lambda timeout; ECS tasks and local runs ignore it, and 0 or unset means no limit.")
     max_nbr_partitions: int | None = Field(default=None, description="Cap on the number of partitions.")
     multi_step_sharding_thresholds: int | None = Field(default=None, description="[MultiStepShardingThresholds] is the number of partitions to trigger the use of multi step sharding. When [MultiStepShardingThresholds] > 0 then [nbrPartitions] is sqrt(nbr of sharding nodes).")
     s3_worker_pool_size: int | None = Field(default=None, description="Worker pool size for s3 operations.")
@@ -270,6 +282,7 @@ class ComputePipesCommonArgs(_Base):
     source_period_key: int | None = Field(default=None, description="The key into table source_period identifying the period the main input file belongs to.")
     sources_config: SourcesConfigSpec | None = Field(default=None, description="Carry-over configuration from table source_config: the main input's columns and domain keys, plus any merged or injected input sources.")
     stage_file_keys: list[StageFileKey] | None = Field(default=None, description="The files the nodes of a reducing step read when its main input reads the stage area through file_key, each with its node and channel. Set by the reducing starter, which re-shards those files across the step's nodes.")
+    step_index: int | None = Field(default=None, description="The step's position in the pipeline's list of steps, the sharding step 0. Set by both starters; recorded on each worker row as pipeline_execution_details.cpipes_step_index.")
     user_email: str | None = Field(default=None, description="The email of the operator who started the pipeline; recorded in the execution-status tables.")
 
 
@@ -364,7 +377,7 @@ class DateFormatLookupSpec(_Base):
 class DistinctSpec(_Base):
     """Configuration for the distinct transformation operator: specify the composite key."""
     comment: str | None = Field(default=None, description="Free text for the reader; ignored by JetStore.")
-    distinct_on: list[str] | None = Field(default=None, description="Columns forming the composite key rows are distinct on.")
+    distinct_on: list[str] = Field(description="Columns forming the composite key rows are distinct on.")
 
 
 class DomainKeyInfo(_Base):
@@ -380,14 +393,14 @@ class DomainKeysSpec(_Base):
 
 
 class ElementParagraph(_Base):
-    """Element: a paragraph of a text template document - one block of markup, wrapped to the document's width."""
+    """A paragraph of a text template document: one block of markup, wrapped to the document width."""
     comment: str | None = Field(default=None, description="Free text for the reader; ignored by JetStore.")
     text: str = Field(description="A paragraph's markup.")
     when: str | None = Field(default=None, description="Predicate gating the element. Absent means always.")
 
 
 class ElementGroup(_Base):
-    """Element: a group of a text template document - children emitted in array order, with a fallback for the case where none of them emitted."""
+    """A group of a text template document: children emitted in array order, with a fallback for the case where none of them emitted."""
     comment: str | None = Field(default=None, description="Free text for the reader; ignored by JetStore.")
     elements: list[Element] = Field(description="A group's children, emitted in array order.")
     empty: str | None = Field(default=None, description="A group's fallback, emitted as one paragraph when no child emitted anything.")
@@ -541,7 +554,7 @@ class InferMappingSpec(_Base):
 
 class InferSpec(_Base):
     """Configuration of the backend-agnostic infer operator: the backend, the model, the prompt and response mapping, the request policy, and each backend's specialized keys."""
-    api: Literal["chat", "completions"] | None = Field(default=None, description="The route to call, passed to the backend: on vllm, chat (/v1/chat/completions) or completions (/v1/completions); on ollama, the ollama api, chat or generate. Engine default: chat (builder).")
+    api: Literal["chat", "completions", "generate"] | None = Field(default=None, description="The route to call, passed to the backend: on vllm, chat (/v1/chat/completions) or completions (/v1/completions); on ollama, the ollama api, chat or generate. Engine default: generate on ollama and chat on vllm (builder).")
     backend: str | None = Field(default=None, description="Which inference server this step runs against. Engine default: ollama (builder).")
     comment: str | None = Field(default=None, description="Free text for the reader; ignored by JetStore.")
     connect_timeout_sec: int | None = Field(default=None, description="Connection and tls handshake timeout. Engine default: 10 (builder).")
@@ -573,7 +586,7 @@ class InferSpec(_Base):
 class InputChannelConfigBase(_Base):
     """InputChannelConfig: In memory channel chaining two compute pipes."""
     comment: str | None = Field(default=None, description="Free text for the reader; ignored by JetStore.")
-    has_grouped_rows: bool | None = Field(default=None, description="HasGroupedRows indicates that the channel contains grouped rows, most likely from the group_by or merge operator.")
+    has_grouped_rows: bool | None = Field(default=None, description="HasGroupedRows indicates that the channel contains grouped rows, most likely from the group_by or merge operator. A splitter may not read a channel of grouped rows, declared here or written by a group_by or merge operator of its step: the start refuses it.")
     name: str = Field(description="The channel name; must be unique across the pipes of a step.")
 
 
@@ -612,8 +625,8 @@ class InputChannelConfigInput(InputChannelConfigBase):
     read_batch_size: int | None = Field(default=None, description="ReadBatchSize: nbr of rows to read per record (format: parquet)")
     read_date_layout: str | None = Field(default=None, description="Date layout used to parse dates on read.")
     reorder_columns_on_read: list[int] | None = Field(default=None, description="Column positions used to reorder the input columns on read.")
-    sampling_max_count: int | None = Field(default=None, description="Cap on the sampled rows.")
-    sampling_rate: int | None = Field(default=None, description="Read one row in n.")
+    sampling_max_count: int | None = Field(default=None, description="The most rows a node keeps from the channel, across all its files: the first sampled, in file order.")
+    sampling_rate: int | None = Field(default=None, description="Read one row in n: the first row of each file, or of each byte range of a large file, then every n-th.")
     trim_columns: bool | None = Field(default=None, description="Trim whitespace around column values.")
     use_lazy_quotes: bool | None = Field(default=None, description="Tolerant csv quote handling; see csv.NewReader.")
     use_lazy_quotes_special: bool | None = Field(default=None, description="Variant of use_lazy_quotes; see csv.NewReader.")
@@ -646,7 +659,7 @@ class InputChannelConfigStage(InputChannelConfigBase):
     is_part_files: bool | None = Field(default=None, description="The file key is a directory of part files rather than a single file.")
     latest_session_only: bool | None = Field(default=None, description="For a stage channel read through file_key: keeps, in each period folder of the read, only the latest session whose run completed, and skips the other session folders (duplicates, and sessions mapped before a model change). A period whose session folders hold data and none of them a completed run is refused. For a feed with one delivery per period.")
     lookback_periods: str | None = Field(default=None, description="Reads earlier source periods when the input is selected by explicit file_key from the stage area: the key is expanded once per period, substituting ${PERIOD_ID}, and the file listings are concatenated. Format: 'N' reads the current period plus N periods back; 'offset:last' reads current-offset back through current-last ('1:1' is the previous period only). Values may reference env vars; ${PERIOD_ID_TYPE} must name the current period id in the env.")
-    merge_channels: list[InputChannelConfig] | None = Field(default=None, description="Input channels merged into this one.")
+    merge_channels: list[InputChannelConfig] | None = Field(default=None, description="Input channels merged into this one. Read only from the input channel of a step's first pipe, on a step after the sharding step, and that pipe may not be a splitter: the start refuses a merge channel on a step that is or may be the sharding step, and under a splitter. A splitter on a later pipe of the step is valid.")
     multi_columns_input: bool | None = Field(default=None, description="MultiColumnsInput: Indicate that input file must have multiple columns, this is used to detect if the wrong delimiter is used (csv,headerless_csv)")
     no_quotes: bool | None = Field(default=None, description="Never quote records on the csv writer, even when a record contains a quote.")
     parquet_schema: ParquetSchemaInfo | None = Field(default=None, description="Schema of the parquet file; typically populated by JetStore from the input file.")
@@ -656,8 +669,8 @@ class InputChannelConfigStage(InputChannelConfigBase):
     read_session_id: str | None = Field(default=None, description="Session id to read from, when reading another session's stage data.")
     read_step_id: str | None = Field(default=None, description="Step id under the stage location to read from.")
     reorder_columns_on_read: list[int] | None = Field(default=None, description="Column positions used to reorder the input columns on read.")
-    sampling_max_count: int | None = Field(default=None, description="Cap on the sampled rows.")
-    sampling_rate: int | None = Field(default=None, description="Read one row in n.")
+    sampling_max_count: int | None = Field(default=None, description="The most rows a node keeps from the channel, across all its files: the first sampled, in file order.")
+    sampling_rate: int | None = Field(default=None, description="Read one row in n: the first row of each file, or of each byte range of a large file, then every n-th.")
     schema_provider: str | None = Field(default=None, description="Key of a schema_providers entry; its settings are synced onto this channel.")
     source_object_type: str | None = Field(default=None, description="Names the source_config object type whose staged deliveries the channel reads with lookback_periods. When the run's client declares that object type cumulative (source_config.is_cumulative), only the latest delivery across the lookback is read: the most recent period folder holding data, and its latest session. Env vars are substituted.")
     trim_columns: bool | None = Field(default=None, description="Trim whitespace around column values.")
@@ -696,10 +709,10 @@ class JetrulesSpec(_Base):
     max_rete_sessions_saved: int | None = Field(default=None, description="MaxReteSessionsSaved is the max nbr of rete sessions to save in err table.")
     metadata_input_sources: list[CsvSourceSpec] | None = Field(default=None, description="MetadataInputSources provide the list of csv sources to load as metadata input sources for jetrules processing.")
     on_error: Literal["pass_through", "drop", "fail"] | None = Field(default=None, description="What to do when a record bundle fails rule execution (ExecuteRules error, max-loop reached, or jets:exception). Range: pass_through (default, the session data is still extracted), drop (the bundle's output is discarded), fail (the pipeline is aborted). Engine default: pass_through (builder).")
-    optimizer_statistics: bool | None = Field(default=None, description="Counts the rule optimizer's statistics over the step's sessions, after each rule set, for the predicates and constants of its antecedents; each node writes one partial file under <stage>/process_name=<process>/session_id=<session>/optimizer_statistics/, which the run_reports function merge_optimizer_statistics merges into the workspace's jet_rules/optimizer_statistics.json. Off by default and free when off; for a statistics process run on demand.")
+    optimizer_statistics: bool | None = Field(default=None, description="Counts the rule optimizer's statistics over the step's sessions, after each rule set, for the predicates and constants of its antecedents; each node writes one partial file under <stage>/process_name=<process>/session_id=<session>/optimizer_statistics/, which the run_reports function merge_optimizer_statistics merges into the process's own statistics file in the workspace, jet_rules/<process>.optimizer_statistics.json, less the rule sets the report directives' optimizerStatisticsExclude names. Off by default and free when off; for a statistics process run on demand.")
     output_channels: list[OutputChannelConfig] = Field(description="OutputChannels specify the output channels to write the extracted entities from JetRules")
     pool_size: int | None = Field(default=None, description="PoolSize is the nbr of worker pool size. Engine default: 1 (validator).")
-    process_name: str | None = Field(default=None, description="ProcessName is the jetrules process name to use.")
+    process_name: str = Field(description="The rules the step runs. Once the run's env variables are substituted, it names a rule sequence of the workspace, or else a rule set by its main rule file, as workspace_control.json lists them. The start refuses a jetrules step that has none, or whose name resolves to neither, and the pipeline does not start; a name still holding a variable the start does not have, or any variable when the document has an addl_env, is left to the run.")
     rule_config: list[dict[str, Any]] | None = Field(default=None, description="RuleConfig provide additional configuration for jetrules processing.")
     use_jet_rules_go: bool | None = Field(default=None, description="Asked for the Go rules engine, retired in October 2026: true is refused when the pipeline starts, false is accepted.")
     use_jet_rules_native: bool | None = Field(default=None, description="Names the native (C++) rules engine, the only one; set or not, it is used.")
@@ -773,6 +786,7 @@ class MapExpression(_Base):
 
 class MapRecordSpec(_Base):
     """Optional configuration for map_record operator: log trace info, read column mapping from db table."""
+    calculate_span_of: str | None = Field(default=None, description="Output column, by its canonical name, whose dates give the run's input span on Pipeline Status: the days from the earliest to the latest value over the records the step maps.")
     comment: str | None = Field(default=None, description="Free text for the reader; ignored by JetStore.")
     error_channel: OutputChannelConfig | None = Field(default=None, description="Channel where mapping errors are reported.")
     fail_on_error: bool | None = Field(default=None, description="Interrupt the pipeline on a mapping error.")
@@ -780,6 +794,7 @@ class MapRecordSpec(_Base):
     is_debug: bool | None = Field(default=None, description="Log trace info.")
     max_error_count: int | None = Field(default=None, description="Cap on the errors reported to the log and the error channel. Errors are logged even when no error_channel is configured. Engine default: 20 (builder).")
     on_error: Literal["pass_through", "drop", "fail"] | None = Field(default=None, description="What to do with a record whose column transformation failed. Range: pass_through (default, the record is sent to the output), drop, fail. fail_on_error is the legacy spelling of on_error: fail, honoured when on_error is not set. Engine default: pass_through (builder).")
+    retain_window: RetainWindowSpec | None = Field(default=None, description="Keep only the records whose date column falls within a window around the file date ($DATE_FILE_KEY), and drop the rest, counted by reason on Pipeline Status.")
 
 
 class MergeFileSpec(_Base):
@@ -1091,6 +1106,13 @@ class ReportCmdSpec(_Base):
     when: ExpressionNode | None = Field(default=None, description="Optional expression to determine if the command is to be executed.")
 
 
+class RetainWindowSpec(_Base):
+    """A map_record step's retain window: an output column and the days before and after the file date between which a record is kept."""
+    column: str = Field(description="Output column, by its canonical name, whose date decides whether a record is kept.")
+    days_after_file_date: int | str | None = Field(default=None, description="Days after the file date the window ends, inclusive; an int or a string with env var substitution, a non-negative integer once substituted. Engine default: 0 (builder).")
+    days_before_file_date: int | str = Field(description="Days before the file date the window starts, inclusive; an int or a string with env var substitution, a non-negative integer once substituted.")
+
+
 class S3CopyFileSpec(_Base):
     """Configuration of the s3_copy_file report command: source and destination bucket/key. Default worker_pool_size is calculated from the number of tasks."""
     comment: str | None = Field(default=None, description="Free text for the reader; ignored by JetStore.")
@@ -1201,9 +1223,9 @@ class SiteOperatorSpec(_Base):
     comment: str | None = Field(default=None, description="Free text for the reader; ignored by JetStore.")
     config: Any | None = Field(default=None, description="The site's own configuration, carried verbatim: JetStore does not decode it, validate it or know its schema.")
     error_channel: OutputChannelConfig | None = Field(default=None, description="Channel where the operator reports row-level errors.")
+    lookups: list[str] | None = Field(default=None, description="Keys of the document's own lookup_tables entries this operator reads. Declaring one is what keeps the table from being pruned before it is loaded; the builder resolves each key to the loaded table and hands them to the factory.")
     max_error_count: int | None = Field(default=None, description="Cap on the records reported to the error channel.")
     output_channels: list[OutputChannelConfig] | None = Field(default=None, description="Channels this operator writes beyond the step's own output_channel. The builder resolves each one and hands the resolved channels to the factory, so the operator names nothing its own step did not declare.")
-    lookups: list[str] | None = Field(default=None, description="Keys of the document's own lookup_tables entries this operator reads. Declaring one is what keeps the table from being pruned before it is loaded; the builder resolves each key to the loaded table and hands them to the factory.")
 
 
 class SortSpec(_Base):
@@ -1256,6 +1278,7 @@ class TableColumnSpec(_Base):
     rdf_type: str | None = Field(default=None, description="The column's rdf type.")
 
 
+# >>> hand-written: before TableSpec
 # The column types an output table may name: `schema.PgTypeNames`, the keys of
 # `pgTypes` in jets/schema/schema.go, which the engine refuses anything outside
 # (`ToPgType`, and `validateOutputTableColumnTypes` in jets/compute_pipes). The
@@ -1281,13 +1304,16 @@ def _output_table_rdf_types(columns):
                 f"it must be one of {', '.join(OUTPUT_TABLE_RDF_TYPES)}"
             )
     return columns
+# <<< hand-written
 
 
 class TableSpec(_Base):
     """Shared configuration to load the pipeline output in JetStore DB (postgres)"""
     channel_spec_name: str | None = Field(default=None, description="ChannelSpecName specify the channel spec. Column provides metadata info")
     check_schema_changed: bool | None = Field(default=None, description="Verify whether the table schema changed before the load.")
+    # >>> hand-written: field TableSpec.columns
     columns: Annotated[list[TableColumnSpec] | None, AfterValidator(_output_table_rdf_types)] = Field(default=None, description="Column metadata of the table.", json_schema_extra={"items": {"properties": {"rdf_type": {"enum": list(OUTPUT_TABLE_RDF_TYPES)}}}})
+    # <<< hand-written
     comment: str | None = Field(default=None, description="Free text for the reader; ignored by JetStore.")
     key: str = Field(description="Key is the table key for reference by compute pipes steps")
     name: str = Field(description="Name is the table name for reference by compute pipes steps, env var replacement used for table name (e.g., ${CLIENT}_${OBJECT_TYPE})")
@@ -1603,6 +1629,13 @@ class TransformationSpecRender(TransformationSpecBase):
     render_config: RenderSpec = Field(description="Configuration of the render operator.")
 
 
+class TransformationSpecClaimSetSummary(TransformationSpecBase):
+    """Summarises a delivery's claim records into its claim-set summary row, read by the feed detection: one partial per node of a step sharded by member, then a merge of the partials on one node, which writes the row."""
+    type: Literal["claim_set_summary"] = Field(description="The operator. Range: map_record, aggregate, analyze, high_freq, partition_writer, anonymize, distinct, shuffling, group_by, filter, sort, merge, jetrules, clustering, ollama, embed, vllm, infer, render.")
+    claim_set_summary_config: ClaimSetSummarySpec = Field(description="Configuration of the claim_set_summary operator: its mode.")
+    output_channel: OutputChannelConfig | None = Field(default=None, description="The channel a partial is emitted on, whose channel spec carries the partial columns. Set in partial mode; a merge writes the summary row and takes none. Required when: equals(claim_set_summary_config.mode, partial).")
+
+
 class TransformationSpecOverride(_Base):
     """Fragments of transformation operator to override fields of the host transformation operator."""
     analyze_config: AnalyzeSpec | None = Field(default=None, description="Configuration of the analyze operator.")
@@ -1622,7 +1655,7 @@ class TransformationSpecOverride(_Base):
     sort_config: SortSpec | None = Field(default=None, description="Configuration of the sort operator.")
 
 
-_TRANSFORMATION_SPEC_TOKENS = ("ollama", "embed", "vllm", "partition_writer", "map_record", "aggregate", "analyze", "high_freq", "anonymize", "distinct", "shuffling", "group_by", "filter", "sort", "merge", "jetrules", "clustering", "infer", "render")
+_TRANSFORMATION_SPEC_TOKENS = ("ollama", "embed", "vllm", "partition_writer", "map_record", "aggregate", "analyze", "high_freq", "anonymize", "distinct", "shuffling", "group_by", "filter", "sort", "merge", "jetrules", "clustering", "infer", "render", "claim_set_summary")
 
 
 class TransformationSpecSite(_Base):
@@ -1667,14 +1700,16 @@ class VllmSpec(_Base):
 
 
 AnonymizeSpec = Annotated[Union[AnonymizeSpecAnonymization, AnonymizeSpecDeIdentification], Field(discriminator="mode"), BeforeValidator(_tag_default("mode", "anonymization"))]
+CsvSourceSpec = Annotated[Union[CsvSourceSpecCpipes, CsvSourceSpecCsvFile], Field(discriminator="type")]
+# >>> hand-written: before Element
 # Element is the one union here with no discriminator field: a paragraph and a
 # group are told apart by which of `text` and `elements` is present, which the
 # matrix records as the two rows' `variant_when`. `extra="forbid"` on both
 # branches is what makes the plain Union exact rather than permissive - an
 # element carrying both matches neither branch, and one carrying neither fails
 # both branches' required field.
+# <<< hand-written
 Element = Annotated[Union[ElementParagraph, ElementGroup], Field(union_mode="left_to_right")]
-CsvSourceSpec = Annotated[Union[CsvSourceSpecCpipes, CsvSourceSpecCsvFile], Field(discriminator="type")]
 FunctionTokenNode = Annotated[Union[FunctionTokenNodeParseDate, FunctionTokenNodeParseDouble, FunctionTokenNodeParseText], Field(discriminator="type")]
 InputChannelConfig = Annotated[Union[InputChannelConfigMemory, InputChannelConfigInput, InputChannelConfigStage, InputChannelConfigGenerator], Field(discriminator="type"), BeforeValidator(_tag_default("type", "memory"))]
 LookupColumnSpec = Annotated[Union[LookupColumnSpecSelect, LookupColumnSpecValue], Field(discriminator="type")]
@@ -1686,7 +1721,7 @@ SplitterSpec = Annotated[Union[SplitterSpecStandard, SplitterSpecExtCount], Fiel
 TransformationColumnSpec = Annotated[Union[TransformationColumnSpecAvrg, TransformationColumnSpecCase, TransformationColumnSpecCount, TransformationColumnSpecDistinctCount, TransformationColumnSpecEval, TransformationColumnSpecHash, TransformationColumnSpecLookup, TransformationColumnSpecMap, TransformationColumnSpecMapReduce, TransformationColumnSpecMax, TransformationColumnSpecMin, TransformationColumnSpecMultiSelect, TransformationColumnSpecSelect, TransformationColumnSpecSum, TransformationColumnSpecValue], Field(discriminator="type")]
 TransformationSpec = Annotated[
     Union[
-        Annotated[Union[TransformationSpecOllama, TransformationSpecEmbed, TransformationSpecVllm, TransformationSpecPartitionWriter, TransformationSpecMapRecord, TransformationSpecAggregate, TransformationSpecAnalyze, TransformationSpecHighFreq, TransformationSpecAnonymize, TransformationSpecDistinct, TransformationSpecShuffling, TransformationSpecGroupBy, TransformationSpecFilter, TransformationSpecSort, TransformationSpecMerge, TransformationSpecJetrules, TransformationSpecClustering, TransformationSpecInfer, TransformationSpecRender], Field(discriminator="type")],
+        Annotated[Union[TransformationSpecOllama, TransformationSpecEmbed, TransformationSpecVllm, TransformationSpecPartitionWriter, TransformationSpecMapRecord, TransformationSpecAggregate, TransformationSpecAnalyze, TransformationSpecHighFreq, TransformationSpecAnonymize, TransformationSpecDistinct, TransformationSpecShuffling, TransformationSpecGroupBy, TransformationSpecFilter, TransformationSpecSort, TransformationSpecMerge, TransformationSpecJetrules, TransformationSpecClustering, TransformationSpecInfer, TransformationSpecRender, TransformationSpecClaimSetSummary], Field(discriminator="type")],
         TransformationSpecSite,
     ],
     Field(union_mode="left_to_right"),
@@ -1703,6 +1738,7 @@ _MATRIX_KEYS = {
     "CaseEnvExpression": ("CaseEnvExpression", "*"),
     "CaseExpression": ("CaseExpression", "*"),
     "ChannelSpec": ("ChannelSpec", "*"),
+    "ClaimSetSummarySpec": ("ClaimSetSummarySpec", "*"),
     "ClusterShardingInfo": ("ClusterShardingInfo", "*"),
     "ClusterShardingSpec": ("ClusterShardingSpec", "*"),
     "ClusterSpec": ("ClusterSpec", "*"),
@@ -1774,6 +1810,7 @@ _MATRIX_KEYS = {
     "RegexNode": ("RegexNode", "*"),
     "RenderSpec": ("RenderSpec", "*"),
     "ReportCmdSpec": ("ReportCmdSpec", "s3_copy_file"),
+    "RetainWindowSpec": ("RetainWindowSpec", "*"),
     "S3CopyFileSpec": ("S3CopyFileSpec", "*"),
     "SchemaColumnSpec": ("SchemaColumnSpec", "*"),
     "SchemaProviderSpecDefault": ("SchemaProviderSpec", "default"),
@@ -1807,6 +1844,7 @@ _MATRIX_KEYS = {
     "TransformationSpecAggregate": ("TransformationSpec", "aggregate"),
     "TransformationSpecAnalyze": ("TransformationSpec", "analyze"),
     "TransformationSpecAnonymize": ("TransformationSpec", "anonymize"),
+    "TransformationSpecClaimSetSummary": ("TransformationSpec", "claim_set_summary"),
     "TransformationSpecClustering": ("TransformationSpec", "clustering"),
     "TransformationSpecDistinct": ("TransformationSpec", "distinct"),
     "TransformationSpecEmbed": ("TransformationSpec", "embed"),
@@ -1833,6 +1871,7 @@ for _m in _MODELS:
     _m.model_rebuild()
 
 
+# >>> hand-written: end
 # ---------------------------------------------------------------------------
 # The runtime document
 # ---------------------------------------------------------------------------
@@ -1882,3 +1921,4 @@ class ComputePipesRuntimeConfig(ComputePipesConfig):
 
 ClusterSpecRuntime.model_rebuild()
 ComputePipesRuntimeConfig.model_rebuild()
+# <<< hand-written

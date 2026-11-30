@@ -371,7 +371,7 @@ type SchemaProviderSpec struct {
 	// (actions_start_common.go) and a schema event may carry any others. One key is read by
 	// JetStore rather than substituted:
 	// ${JETS_IGNORE_FILE}: a '|'-delimited list of path suffixes, extension included
-	// (e.g. "test_harness_filters.txt|notes/readme.txt"), excluded from the input folder
+	// (e.g. "run_properties.txt|notes/readme.txt"), excluded from the input folder
 	// listing by ShardFileKeys so that a control or property file dropped beside the data is
 	// neither loaded nor counted towards the sharding tier. It applies to the "input"
 	// channel type only, the stage folder being JetStore's own, and absent or empty
@@ -601,8 +601,8 @@ type TransformationSpec struct {
 	Comment string `json:"comment,omitempty"` // free text for the reader; ignored by JetStore
 	// Type range: map_record, aggregate, analyze, high_freq, partition_writer, anonymize,
 	// distinct, shuffling, group_by, filter, sort, merge, jetrules, clustering, ollama,
-	// embed, vllm, render
-	// Format takes precedence over SchemaProvider's Format (from OutputChannelConfig)
+	// embed, vllm, infer, render, claim_set_summary
+	// Any other value names a site operator (site_operators.go).
 	Type                  string                           `json:"type,omitempty"`
 	NewRecord             bool                             `json:"new_record,omitzero"`
 	Columns               []TransformationColumnSpec       `json:"columns,omitempty"`
@@ -628,14 +628,14 @@ type TransformationSpec struct {
 	OutputChannel         OutputChannelConfig              `json:"output_channel,omitzero"`
 	ConditionalConfig     []*ConditionalTransformationSpec `json:"conditional_config,omitzero"`
 	When                  *ExpressionNode                  `json:"when,omitzero"`
+	ClaimSetSummaryConfig *ClaimSetSummarySpec             `json:"claim_set_summary_config,omitzero"`
 }
 
 // SiteOperatorSpec is the configuration of an operator this deployment supplies.
 //
-// **One field on the union for all of them rather than one per operator**, which
-// is the whole difference between this and the eighteen `*_config` pointers
-// above: which operators a site has is not JetStore's business, and a union
-// branch per site token would make it so.
+// **One field on the union for all of them rather than one per operator**, which is the
+// whole difference between this and the operators' own `*_config` pointers: which operators
+// a site has is not JetStore's business, and a union branch per site token would make it so.
 //
 // It exists because a site operator is not merely inconvenient to configure
 // without it -- it is unconfigurable, and silently so. The cpipes document
@@ -689,7 +689,7 @@ type SiteOperatorSpec struct {
 	// Lookups names the document's own `lookup_tables` entries this operator
 	// reads, by their `key`. The builder resolves each one to the loaded table
 	// and hands them over on OperatorArgs.Lookups, which is OutputChannels' move
-	// on the other field §12.6 withholds: `lookupTableManager` stays out of
+	// on the other field operators are denied: `lookupTableManager` stays out of
 	// OperatorEnv and the operator names no table its own step did not.
 	//
 	// **Declaring one is what makes it load, and that is this field's first
@@ -753,6 +753,28 @@ type MapRecordSpec struct {
 	MaxErrorCount        int                  `json:"max_error_count,omitzero"`
 	FailOnError          bool                 `json:"fail_on_error,omitzero"`
 	IsDebug              bool                 `json:"is_debug,omitzero"`
+	// CalculateSpanOf names an output column, by its canonical name, whose
+	// dates the step tracks: the days from the earliest to the latest value
+	// over the records it maps are the run's input span, shown on Pipeline
+	// Status (input_span.go).
+	CalculateSpanOf string `json:"calculate_span_of,omitempty"`
+	// RetainWindow keeps only the records whose date column falls within a
+	// window around the file's date, $DATE_FILE_KEY, and drops the rest,
+	// counting them by reason (retain_window.go).
+	RetainWindow *RetainWindowSpec `json:"retain_window,omitzero"`
+}
+
+// RetainWindowSpec is a map_record step's retain window. Column is an output
+// column, by its canonical name. A record is kept when its column carries a
+// date from the file date less DaysBeforeFileDate to the file date plus
+// DaysAfterFileDate, both inclusive; DaysAfterFileDate defaults to 0. Each day
+// count is an int or a string with env var substitution, e.g.
+// "${RETAIN_WINDOW_DAYS}", and must be a non-negative integer once
+// substituted.
+type RetainWindowSpec struct {
+	Column             string `json:"column"`
+	DaysBeforeFileDate any    `json:"days_before_file_date"`
+	DaysAfterFileDate  any    `json:"days_after_file_date,omitzero"`
 }
 
 // AnalyzeSpec configuration
@@ -1228,7 +1250,7 @@ type SortSpec struct {
 }
 
 // JetrulesSpec configuration
-// ProcessName is the jetrules process name to use.
+// ProcessName (required) names, after env substitution, a rule sequence or else a rule set (main rule file); the start refuses none or neither.
 // UseJetRulesNative names the C++ engine, the only one; set or not, it is used.
 // UseJetRulesGo asked for the Go engine, retired in October 2026: true is refused
 // when the pipeline starts (validateNoGoEngine), false is accepted.
@@ -1700,4 +1722,25 @@ type VllmSpec struct {
 	// The backend-agnostic configuration, embedded anonymously so encoding/json
 	// field promotion gives the wire shape the ollama operator has (15a).
 	InferCommonSpec
+}
+
+// ClaimSetSummarySpec configures the claim_set_summary operator
+// (pipe_transformation_claim_set_summary.go).
+//
+// Mode is partial or merge. In a partial mode the operator runs on every node
+// of a step whose input is sharded by member, summarises the records it reads
+// and emits, once it has read the last, one partial record (the columns of
+// claimset.PartialColumns) on its output channel; it forwards no record. In a
+// merge mode it runs in a later step on one node, reads every partial of the
+// run from its input channel, and writes the delivery's row of
+// jetsapi.claim_set_summary; it has no output channel.
+//
+// Resolved is set by the start of the step, never authored: the feed and the
+// delivery the run's summary is for, or why there is none, as a
+// claimset.Resolution in JSON. The start resolves them once, from the
+// database, so the nodes read neither the profile nor the registrations.
+type ClaimSetSummarySpec struct {
+	Comment  string          `json:"comment,omitempty"` // free text for the reader; ignored by JetStore
+	Mode     string          `json:"mode,omitempty"`
+	Resolved json.RawMessage `json:"resolved,omitempty"`
 }

@@ -27,6 +27,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/artisoft-io/jetstore/jets/dbtest"
 	"github.com/artisoft-io/jetstore/jets/schema"
 	"github.com/artisoft-io/jetstore/jets/workspace"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -50,19 +51,7 @@ func startupOrderDB(t *testing.T, name string) *pgxpool.Pool {
 	if err != nil {
 		t.Fatalf("parsing JETS_TEST_DSN: %v", err)
 	}
-	admin, err := pgxpool.New(ctx, os.Getenv("JETS_TEST_DSN"))
-	if err != nil {
-		t.Fatalf("connecting to the maintenance database: %v", err)
-	}
-	if _, err := admin.Exec(ctx, "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)"); err != nil {
-		admin.Close()
-		t.Fatalf("dropping %s: %v", name, err)
-	}
-	if _, err := admin.Exec(ctx, "CREATE DATABASE "+name); err != nil {
-		admin.Close()
-		t.Fatalf("creating %s: %v", name, err)
-	}
-	admin.Close()
+	name = dbtest.CreateDatabase(t, name)
 	u.Path = "/" + name
 	pool, err := pgxpool.New(ctx, u.String())
 	if err != nil {
@@ -140,7 +129,7 @@ func hasColumn(t *testing.T, pool *pgxpool.Pool, table, column string) bool {
 // useImageRelease points the process at the image's schema file and release, which
 // is what RunUpdateDb's child inherited already: it passes os.Environ() through and
 // sets no cmd.Dir, so running the migration in process reads the same file
-// (`RunUpdateDb`, `jets/datatable/workspace_helper_functions.go:198`).
+// (`RunUpdateDb`, `jets/datatable/workspace_helper_functions.go`).
 func useImageRelease(t *testing.T) {
 	t.Helper()
 	t.Setenv("JETS_VERSION", imageRelease)

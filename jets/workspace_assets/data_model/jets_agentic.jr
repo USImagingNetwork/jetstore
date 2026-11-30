@@ -145,7 +145,15 @@ class jetsa:Incident {
     jetsa:incident_step_ref as text,
     jetsa:incident_shard_ref as int,
     jetsa:incident_confounders as array of text,
-    jetsa:incident_model_version as text
+    jetsa:incident_model_version as text,
+    jetsa:incident_error_code as text,
+    jetsa:incident_client as text,
+    jetsa:incident_process_name as text,
+    jetsa:incident_anchor_start_time as datetime,
+    jetsa:incident_source_client as text,
+    jetsa:incident_source_org as text,
+    jetsa:incident_source_object_type as text,
+    jetsa:incident_feed as text
   ],
   $object_properties = [
     jetsa:hypotheses as array of resource
@@ -299,6 +307,10 @@ text jetsa:INCIDENT_LOCUS_ROWS_LOST_SILENTLY = "rows_lost_silently";
 text jetsa:INCIDENT_LOCUS_PER_RECORD_FAILURES_REPORTED = "per_record_failures_reported";
 text jetsa:INCIDENT_LOCUS_PER_RECORD_FAILURES_UNREPORTABLE = "per_record_failures_unreportable";
 text jetsa:INCIDENT_LOCUS_WRITTEN_NOT_ARRIVED = "written_not_arrived";
+text jetsa:INCIDENT_LOCUS_DELIVERY_OVERDUE = "delivery_overdue";
+text jetsa:INCIDENT_LOCUS_DELIVERY_DEPARTS_PROFILE = "delivery_departs_profile";
+text jetsa:INCIDENT_LOCUS_JOB_FAILED = "job_failed";
+text jetsa:INCIDENT_LOCUS_MAIN_INPUT_EMPTY = "main_input_empty";
 
 # jetsa:severity enum (Severity)
 text jetsa:SEVERITY_INFO = "info";

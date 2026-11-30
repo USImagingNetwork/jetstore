@@ -93,6 +93,7 @@ import {
   unservedScreenMessage,
   withReturnTo,
 } from "./routes";
+import { ExecutionPopup, executionPopupFor, type ExecutionPopupRequest } from "./ExecutionPopup";
 import { FormDialog, isDialogCancel, useFormDialog } from "../userflow/FormDialog";
 import { FormRenderer } from "../userflow/FormRenderer";
 import type { FormAction } from "../userflow/form";
@@ -158,6 +159,8 @@ export function FlowRunner({ api }: { api: ApiClient }) {
   const customButtons = api.currentUser?.customButtons ?? [];
   /** A refused clipboard write's text; see the host's `showText`. */
   const [shownText, setShownText] = useState<{ title: string; text: string } | null>(null);
+  /** A run's execution pop-up over the flow, as on Home (2026-11-28; `ExecutionPopup.tsx`). */
+  const [executionPopup, setExecutionPopup] = useState<ExecutionPopupRequest | null>(null);
   const [busy, setBusy] = useState(false);
   /**
    * Bumped whenever the form state changes, so this screen re-renders with it.
@@ -284,6 +287,17 @@ export function FlowRunner({ api }: { api: ApiClient }) {
         // findings list rather than a loaded flow with no position — it is
         // reported through the same list a bad document is. See `startAtPosition`.
         const opensAt = startAtPosition(flow.flow, requestedStart);
+        // **The flow's `formStateInitializer`, run before its first state draws.**
+        // `homeFiltersUF` names `seedFromHomeFilters`, so the filters dialog reopens
+        // with the answers that set the filters standing: its tables tick the rows
+        // chosen last time and its text fields hold what was typed. The name was
+        // resolved at load and checked by every document test, and nothing called
+        // it, so the dialog opened empty every time (2026-11-23). `load` has
+        // already refused a name the registry lacks.
+        const initializer = flow.flow.formStateInitializer;
+        if (initializer !== undefined) {
+          productionRegistry.initializers[initializer]?.({ formState, group: 0, flowKey: key });
+        }
         setLoaded({ workspaceName: active.name, flow });
         setPosition(opensAt);
       } catch (error) {
@@ -305,7 +319,7 @@ export function FlowRunner({ api }: { api: ApiClient }) {
     return () => {
       cancelled = true;
     };
-  }, [key, workspaceApi, requestedStart]);
+  }, [key, formState, workspaceApi, requestedStart]);
 
   const fetcher: DataTableFetcher = useCallback(
     (payload) => api.dataTable(payload),
@@ -788,6 +802,15 @@ export function FlowRunner({ api }: { api: ApiClient }) {
         case "navigate": {
           // See `exit`: this app serves the destinations now, and says so when it
           // does not. A flow reached from a flow carries this one back.
+          //
+          // `homeFiltersUF` draws Home's pipelines table, and its three
+          // execution buttons open over the flow as they do over Home: leaving
+          // would lose the flow's answers as well as the selected run.
+          const popup = executionPopupFor(action.configScreenPath, request.params);
+          if (popup !== null) {
+            setExecutionPopup(popup);
+            return;
+          }
           const to = inAppPath(action.configScreenPath, request.params);
           if (to !== null) void navigate(withReturnTo(to, here));
           else setError(unservedScreenMessage(action.label, request.path));
@@ -946,6 +969,10 @@ export function FlowRunner({ api }: { api: ApiClient }) {
 
       {shownText !== null && (
         <TextDialog title={shownText.title} text={shownText.text} onClose={() => setShownText(null)} />
+      )}
+
+      {executionPopup !== null && (
+        <ExecutionPopup api={api} request={executionPopup} onClose={() => setExecutionPopup(null)} />
       )}
 
       {dialogForm !== null && (

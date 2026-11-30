@@ -101,7 +101,9 @@ class IncidentClassification(StrEnum):
 
 class IncidentLocus(StrEnum):
     """**Ours entirely, and it is the taxonomy the triage design derived from
-    the execution record** (9 values). Not in the proposal at any level.
+    the execution record** (13 values: nine positions in a run's record, then
+    two positions in a feed's deliveries, then a job's failure, then a run whose
+    main input held no records). Not in the proposal at any level.
 
     **A locus is where in the record a cause would have to have left its
     evidence; it is not a cause.** The triage design's finding is that the
@@ -128,6 +130,46 @@ class IncidentLocus(StrEnum):
 
     Ordered by how early the failure occurs, which is also roughly the order of
     how little the record retains. Appended to, never renumbered.
+
+    **The last two are positions in a feed's deliveries rather than in a run,
+    and they are appended rather than placed first.** A delivery precedes the
+    run that loads it, so by the ordering rule above both belong before
+    `run_not_started`; by the rule after it they go at the end, and the second
+    rule wins because the stored values and the CHECK's order outlive any one
+    reading of "how early". So the member order is no longer failure order for
+    these two, and a reader who sorts by it should know that.
+
+    **Both remain predicates over `jetsapi`.** A feed detector reads outside
+    the execution record — the registration of a delivery against a declared
+    profile — and writes an anomaly row with subject `feed`; the locus reads that
+    row. The specific departure (stale, restated, incomplete, too large) is the
+    anomaly's signal and not the locus, which is why two loci suffice for seven
+    detectors. **Neither has a session of its own when nothing arrived**: an
+    incident at `delivery_overdue` is keyed on the last delivery's session — the
+    one after which nothing came — with the feed as its subject.
+
+    The names are observations against a declaration, not diagnoses:
+    *overdue* and *departs* say what was seen, not that the feed is at fault,
+    and the declaration may be what is wrong.
+
+    **The twelfth, `job_failed`, is a job's failure, and it is appended for the
+    same reason.** JetStore's jobs (the purge, file registration) and a
+    workspace's custom Lambdas record a failure as a run header with no
+    pipeline configuration, no input session and status `failed`, under a
+    session of its own. Triage evaluates such a header at this locus only, and
+    every run locus reads `not_evaluable` on it, so a job is never read as a
+    run that did not start. Its failures are grouped as a run's are, by client,
+    process name and locus, and a job records only its failures, so its
+    condition ends at a person's verdict rather than at an absent run.
+
+    **The thirteenth, `main_input_empty`, is a run whose main input held no
+    records, appended by the same rule.** The sharding step (`cpipes_step_id`
+    `reducing00`) completed on every worker and read 0 records in all, the sum
+    the run's `main_input_records_count` is written from. Such a run reaches
+    none of its later steps, so on it `step_never_started` is not evaluable and
+    says why. A feed's profile may declare empty deliveries expected, and the
+    locus is then absent, its basis naming the declaration: whether an empty
+    file is wrong is the feed's to say, not the record's.
     """
 
     # row 1: header terminal, zero worker rows.
@@ -149,6 +191,44 @@ class IncidentLocus(StrEnum):
     per_record_failures_unreportable = "per_record_failures_unreportable"
     # row 9: `output_location` names a destination the data is not at.
     written_not_arrived = "written_not_arrived"
+    # A feed anomaly with signal `arrival`: no delivery within the declared
+    # cadence of the last one.
+    delivery_overdue = "delivery_overdue"
+    # A feed anomaly with any other signal: a delivery that arrived and departs
+    # from the feed's declared profile (size, freshness, span, completeness,
+    # overlap, repetition).
+    delivery_departs_profile = "delivery_departs_profile"
+    # A job's failure: a run header with no pipeline configuration
+    # (`pipeline_config_key` 0) and no input session, at status `failed`, which
+    # JetStore's jobs and a workspace's custom Lambdas write when they fail. A
+    # job is not a pipeline, so none of the nine run positions describes it
+    # (`run_not_started` would say a run was submitted and never ran), and it
+    # is appended rather than placed with them, by the rule above.
+    job_failed = "job_failed"
+    # A run whose main input held no records: its sharding step completed on
+    # every worker and read 0 records in all. It is a run position, appended
+    # rather than placed with the nine, by the rule above.
+    main_input_empty = "main_input_empty"
+
+
+class RunFindingVerdict(StrEnum):
+    """What triage found at one run locus, and one error code, of one run (4 values).
+
+    **A vocabulary of the jetsapi.run_finding table only**: no entity reaches it,
+    so it is emitted as that table's CHECK and nowhere else. A run condition is read
+    from these rows, because a run's findings are otherwise computed and never
+    stored, and only a stored verdict can say where a condition ends.
+
+    The three verdicts of a locus, plus `quiet`: at per_record_failures_reported,
+    a code whose stored rows fall below its reporting threshold, or whose kind is
+    debug, was seen and does not report. A quiet run neither joins nor ends the
+    code's condition.
+    """
+
+    present = "present"
+    quiet = "quiet"
+    absent = "absent"
+    not_evaluable = "not_evaluable"
 
 
 class IncidentStatus(StrEnum):
@@ -763,7 +843,7 @@ class Hypothesis(JetsaEntity):
         "The evidence against — required; empty only where the agent explicitly asserts none exists (the proposal's rule)."
     )
     hypothesis_locus: IncidentLocus = prop(
-        "**The triage classifier's verdict this hypothesis was derived from** - the same nine-value "
+        "**The triage classifier's verdict this hypothesis was derived from** - the same "
         "vocabulary Incident.incident_locus is constrained by, deliberately not a second list. Added "
         "before the first row was written rather than after. Required: the ranker's headline finding "
         "is that 20 of 29 model-generated hypotheses sat at loci triage did not find present, and "
@@ -895,8 +975,9 @@ class Incident(JetsaEntity):
         "when a detector emitted an observation rather than when triage clustered them."
     )
     incident_locus: IncidentLocus = prop(
-        "**Where in the execution record the evidence sits** - the nine loci, the taxonomy "
-        "the record can evidence and the one the triage classifier classifies deterministically. "
+        "**Where in the record the evidence sits** - ten positions in a run's execution record, "
+        "two in a feed's deliveries and a job's failure, the taxonomy the record can evidence and the one the "
+        "triage classifier classifies deterministically. "
         "Required, and carried beside classification rather than instead of it: the locus is "
         "evidence, the classification is a claim."
     )
@@ -914,7 +995,7 @@ class Incident(JetsaEntity):
     status: IncidentStatus = prop("Where the incident sits in the proposal's incident state machine.")
     incident_step_ref: str | None = prop(
         "The `cpipes_step_id` the incident localises to, where the locus supplies one. Optional "
-        "by construction - four of the nine loci have no step. An incident that sets it "
+        "by construction - four of the nine run loci have no step, and neither delivery locus has one. An incident that sets it "
         "should carry step_label_ambiguous in incident_confounders.",
         default=None,
     )
@@ -938,6 +1019,71 @@ class Incident(JetsaEntity):
         default=None,
     )
     incident_model_version: str = prop("The proposal's domain_model_version, class-scoped: the model version the incident was raised against.")
+    incident_error_code: str | None = prop(
+        "The error code the incident is for, at locus per_record_failures_reported only: one run can "
+        "report several codes, each with its own threshold and its own verdict, so each code a run "
+        "reports is an incident of its own and the incident id carries the code's slug. Derived when "
+        "the run's process_errors rows are read (jets/errorcode), never stored on them. Null at every "
+        "other locus, and on a per-record incident written before codes, which stands for every code "
+        "of its session.",
+        default=None,
+    )
+    incident_client: str | None = prop(
+        "For an incident at a run locus, the client of the run it is written on. With "
+        "incident_process_name, the three incident_source columns, incident_locus and "
+        "incident_error_code it is the key of the run condition the incident stands for: the "
+        "consecutive runs of one process for one client, from one main input source, whose finding at "
+        "the locus is present. Carried on the incident so that the incident is found by "
+        "its key and position after the run it is written on has been deleted. Null at a delivery "
+        "locus, and on a run incident written before run conditions.",
+        default=None,
+    )
+    incident_process_name: str | None = prop(
+        "For an incident at a run locus, the process name of the run it is written on: part of the "
+        "run condition's key, as incident_client is. Null where incident_client is.",
+        default=None,
+    )
+    incident_anchor_start_time: datetime | None = prop(
+        "The incident's position in its condition's order, kept on the incident so that it survives "
+        "the deletion of the session it is written on. For an incident at a run locus, the start time "
+        "of the run it is written on, the first run of its condition, among the process's runs. For an "
+        "incident at a delivery locus, the delivery's arrival: its session id read as epoch "
+        "milliseconds, the value a feed condition orders its positions by. Null on an incident that "
+        "carries no key: where incident_client and incident_feed are both null.",
+        default=None,
+    )
+    incident_source_client: str | None = prop(
+        "For an incident at a run locus, the client of the run's main input registration: with "
+        "incident_source_org and incident_source_object_type, the source of the run's main input "
+        "(jetsapi.input_registry's client, org and object_type, by the run's main_input_registry_key). "
+        "It is part of the run condition's key, so the runs of one process are grouped by the source "
+        "their main input came from, and each source's runs are judged against that source's own. "
+        "Distinct from the file's object type a session registration names. The empty string on a run "
+        "with no main input registration, and on a job's failure, which has no main input. Null at a "
+        "delivery locus, and on a run incident written before run conditions carried the source, which "
+        "is then found only by a run with no source.",
+        default=None,
+    )
+    incident_source_org: str | None = prop(
+        "For an incident at a run locus, the org of the run's main input registration: part of the "
+        "source, as incident_source_client is. Empty and null where incident_source_client is.",
+        default=None,
+    )
+    incident_source_object_type: str | None = prop(
+        "For an incident at a run locus, the object type of the run's main input registration: part of "
+        "the source, as incident_source_client is. Empty and null where incident_source_client is.",
+        default=None,
+    )
+    incident_feed: str | None = prop(
+        "For an incident at a delivery locus, the feed it is for: the subject ref of the feed anomalies "
+        "that place it, which is the feed's input_registry.table_name. With incident_locus it is the "
+        "key of the feed condition the incident stands for, and incident_anchor_start_time its "
+        "position, so the incident is found by its key and position after the delivery it is written "
+        "on has been deleted. Null at a run locus, on a feed incident written before feed incidents "
+        "carried a key, on a session whose id is not a time (it has no position), and on a session "
+        "carrying findings of two feeds at the locus, whose incident cannot be one feed's.",
+        default=None,
+    )
 
 
 class Remediation(JetsaEntity):

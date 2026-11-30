@@ -85,9 +85,15 @@ const SAVED_KEYS = [
   "hfEndOffset",
 ] as const;
 
-/** The two tables the Dart filters, by name. */
+/**
+ * The two tables the Dart filters, by name. The data-registry filters name
+ * `input_registry_live`, the view of the live registrations, which the three
+ * tables they apply to read since registrations of a deleted session are marked
+ * rather than deleted (2026-11-27). On a database the migration has not reached
+ * the server reads the table under that name (`resolveLiveRegistry`).
+ */
 const EXEC_STATUS = "pipeline_execution_status";
-const INPUT_REGISTRY = "input_registry";
+const INPUT_REGISTRY = "input_registry_live";
 
 /** The Session Registry tab's view. */
 const SESSION_REGISTRY = "session_registry_view";
@@ -294,6 +300,15 @@ export function clearHomeFilters(context: EscapeContext): Promise<string | null>
  * **Not an escape**, because no document names it — the action *type* is the
  * reference, and `actionDispatch` turns it into a `promptFilter` request the host
  * serves. An escape name would be a second way to reach the same behaviour.
+ *
+ * **A session id matches a run's `session_id` or its `input_session_id`**
+ * (2026-11-23, a departure from the Dart). An incident names the session its
+ * evidence came from, and for a file that is the session the file was registered
+ * under, which the pipeline run that read it carries as `input_session_id`; for a
+ * domain table it is the run's own `session_id`. With `session_id` alone, the
+ * run behind a file's incident could not be found by its session at all. The
+ * union is one `orWith`, which `visitWhereClause` writes as
+ * `( a IN (…) OR b IN (…) )`, and `request_id` keeps its single column.
  */
 export function setIdFilter(column: "session_id" | "request_id", input: string): void {
   const values = input.split(",").map((part) => part.trim());
@@ -301,11 +316,17 @@ export function setIdFilter(column: "session_id" | "request_id", input: string):
     column === "session_id"
       ? "pipeline_execution_status.input_session_id"
       : "pipeline_execution_status.input_request_id";
-  store.homeFilters = [where({ table: EXEC_STATUS, column, defaultValue: values })];
-  store.dataRegistryFilters = [
-    where({ table: INPUT_REGISTRY, column, joinWith }),
-    where({ table: EXEC_STATUS, column, defaultValue: values }),
-  ];
+  const byId = (): WhereClause =>
+    where({
+      table: EXEC_STATUS,
+      column,
+      defaultValue: values,
+      ...(column === "session_id"
+        ? { orWith: where({ table: EXEC_STATUS, column: "input_session_id", defaultValue: values }) }
+        : {}),
+    });
+  store.homeFilters = [byId()];
+  store.dataRegistryFilters = [where({ table: INPUT_REGISTRY, column, joinWith }), byId()];
 }
 
 /**

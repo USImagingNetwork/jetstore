@@ -4,8 +4,9 @@
  * than at the scheduled hour.
  *
  * **What it shows is what the commands recorded about themselves**
- * (`jetsapi.agentic_detection_run`), one row per task, its two commands side by
- * side. A task the record has not seen finish also shows what ECS says about it,
+ * (`jetsapi.agentic_detection_run`), one row per task, its three commands side by
+ * side: anomaly detection over the runs, the feed checks over the deliveries, and
+ * shadow triage over both. A task the record has not seen finish also shows what ECS says about it,
  * because a task that never got as far as starting a command -- an image that
  * would not pull, a container stopped for memory -- has no other way onto this
  * screen.
@@ -20,6 +21,8 @@ import { Link } from "react-router-dom";
 
 import { SessionExpiredError, type ApiClient } from "../api/client";
 import { AGENT_SUPERVISION } from "../incidents/api";
+import { Pager, showsPager, usePaging } from "../datatable/Pager";
+import { lastPageIndex } from "../datatable/model";
 import { useNotifications } from "../shell/notifications";
 import "./detection.css";
 import {
@@ -31,9 +34,16 @@ import {
   type DetectionList,
   type DetectionRunRow,
   type DetectionTaskRun,
+  type FeedSummary,
   type TaskState,
   type TriageSummary,
 } from "./api";
+
+/**
+ * The page sizes offered, the first being where the list starts. A row is one
+ * task, and the screen pages them in memory.
+ */
+export const DETECTION_PAGE_SIZES = [20, 40, 100, 200] as const;
 
 /** How often the screen re-reads while a run is in flight. */
 const POLL_MS = 10_000;
@@ -70,6 +80,13 @@ export function DetectionScreen({ api }: { api: ApiClient }) {
 
   const tasks = useMemo(() => groupByTask(list?.runs ?? []), [list]);
   const anyInFlight = tasks.some(inFlight);
+  const paging = usePaging(DETECTION_PAGE_SIZES);
+  const { page, rowsPerPage, offset, setPage } = paging;
+  const shown = tasks.slice(offset, offset + rowsPerPage);
+  // A re-read can shorten the list under the page shown; stay on a page with rows.
+  useEffect(() => {
+    if (page > 0 && offset >= tasks.length) setPage(lastPageIndex(tasks.length, rowsPerPage));
+  }, [page, offset, tasks.length, rowsPerPage, setPage]);
 
   // Re-read while something is running, so a manual run is watched to its end
   // without pressing Refresh. Stops on its own when nothing is in flight.
@@ -155,7 +172,7 @@ export function DetectionScreen({ api }: { api: ApiClient }) {
       </div>
 
       <div className="body">
-        <main className="main">
+        <main className="main main-scroll">
           {list?.deploymentError && (
             <div className="empty" role="alert">
               <p>The detection task is configured incompletely on this deployment.</p>
@@ -191,15 +208,27 @@ export function DetectionScreen({ api }: { api: ApiClient }) {
                     <th scope="col">Trigger</th>
                     <th scope="col">Window</th>
                     <th scope="col">Anomaly detection</th>
+                    <th scope="col">Feed checks</th>
                     <th scope="col">Shadow triage</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {tasks.map((t) => (
+                  {shown.map((t) => (
                     <TaskRow key={t.taskRef} task={t} ecs={list?.taskStates?.[t.taskRef]} />
                   ))}
                 </tbody>
               </table>
+              {showsPager(paging, tasks.length) && (
+                <Pager
+                  page={page}
+                  rowsPerPage={rowsPerPage}
+                  sizes={paging.sizes}
+                  totalRowCount={tasks.length}
+                  rowsOnPage={shown.length}
+                  onPage={setPage}
+                  onRowsPerPage={paging.setRowsPerPage}
+                />
+              )}
             </div>
           )}
           <p className="empty-sub detection-note">
@@ -215,6 +244,16 @@ export function DetectionScreen({ api }: { api: ApiClient }) {
 function TaskRow({ task, ecs }: { task: DetectionTaskRun; ecs?: TaskState }) {
   const [open, setOpen] = useState(false);
   const triageSummary = task.triage?.summary as TriageSummary | null | undefined;
+  // A shadow triage that failed because its attestation does not hold records
+  // that as its error, and its summary says the same thing in the attestation
+  // line, so the cell says it once. Attesting is the command's last step and an
+  // attestation that could not be read leaves attestationRead false
+  // (`doAttest`, jets/cmds/shadow_triage/main.go), so any other failure keeps its
+  // error message.
+  const triageFailedOnAttestation =
+    task.triage?.status === "failed" &&
+    triageSummary?.attestationRead === true &&
+    triageSummary.attestationHeld === false;
   return (
     <>
       <tr>
@@ -241,7 +280,12 @@ function TaskRow({ task, ecs }: { task: DetectionTaskRun; ecs?: TaskState }) {
           </CommandCell>
         </td>
         <td>
-          <CommandCell row={task.triage}>
+          <CommandCell row={task.feed}>
+            {(s) => <FeedDetail summary={s as FeedSummary} />}
+          </CommandCell>
+        </td>
+        <td>
+          <CommandCell row={task.triage} errorRestated={triageFailedOnAttestation}>
             {(s) => (
               <TriageDetail
                 summary={s as TriageSummary}
@@ -254,7 +298,7 @@ function TaskRow({ task, ecs }: { task: DetectionTaskRun; ecs?: TaskState }) {
       </tr>
       {open && triageSummary && (
         <tr className="detection-expansion-row">
-          <td colSpan={5}>
+          <td colSpan={6}>
             <TriageExpansion summary={triageSummary} />
           </td>
         </tr>
@@ -265,9 +309,12 @@ function TaskRow({ task, ecs }: { task: DetectionTaskRun; ecs?: TaskState }) {
 
 function CommandCell({
   row,
+  errorRestated = false,
   children,
 }: {
   row?: DetectionRunRow;
+  /** The summary says what the error message says, so the message is left out. */
+  errorRestated?: boolean;
   children: (summary: object) => ReactNode;
 }) {
   if (!row) return <span className="empty-sub">not recorded</span>;
@@ -277,7 +324,9 @@ function CommandCell({
       {row.finishedAt && (
         <span className="empty-sub"> {duration(row.startedAt, row.finishedAt)}</span>
       )}
-      {row.errorMessage && <div className="detection-error">{row.errorMessage}</div>}
+      {row.errorMessage && !errorRestated && (
+        <div className="detection-error">{row.errorMessage}</div>
+      )}
       {row.summary && children(row.summary)}
     </div>
   );
@@ -302,6 +351,40 @@ function AnomalyDetail({ summary: s }: { summary: AnomalySummary }) {
   );
 }
 
+/**
+ * The feed checks' result: what was found, and over how many feeds. A feed with
+ * no profile is not judged, which is not the same as clean, so their number is
+ * shown whenever there are any; the per-check coverage is in the record and the
+ * command's log.
+ */
+function FeedDetail({ summary: s }: { summary: FeedSummary }) {
+  const errors = s.feedErrors ?? [];
+  const unprofiled = n(s.unprofiledFeeds);
+  return (
+    <div className="detection-summary">
+      <div>
+        {count(s.anomaliesFound, "anomaly", "anomalies")} over{" "}
+        {count(s.profiledFeeds, "profiled feed", "profiled feeds")}: {n(s.anomaliesWritten)}{" "}
+        written, {n(s.anomaliesAlreadyRecorded)} already recorded
+        {s.dryRun && " (dry run)"}
+      </div>
+      {unprofiled > 0 && (
+        <div className="empty-sub" data-testid="feed-unprofiled">
+          {unprofiled === 1
+            ? "1 feed has no profile and was not judged."
+            : `${unprofiled} feeds have no profile and were not judged.`}
+        </div>
+      )}
+      {errors.length > 0 && (
+        <div className="detection-error">
+          {count(errors.length, "feed", "feeds")} could not be checked:{" "}
+          {errors.map((e) => `${e.tableName} (${e.error})`).join(", ")}
+        </div>
+      )}
+    </div>
+  );
+}
+
 function TriageDetail({
   summary: s,
   open,
@@ -320,6 +403,12 @@ function TriageDetail({
         already raised
         {s.dryRun && " (dry run)"}
       </div>
+      {(s.sentinelSkipped ?? 0) > 0 && (
+        <div data-testid="sentinel-skipped">
+          {count(s.sentinelSkipped, "failure", "failures")} on the shared legacy session skipped, not
+          classified
+        </div>
+      )}
       {s.attestationRead && (
         <div
           className={s.attestationHeld ? "detection-held" : "detection-error"}
@@ -373,8 +462,50 @@ function TriageExpansion({ summary: s }: { summary: TriageSummary }) {
           </tbody>
         </table>
       )}
-      {s.attestation && <pre className="detection-attestation">{s.attestation}</pre>}
+      {s.attestation && <AttestationReport text={s.attestation} />}
     </div>
+  );
+}
+
+/**
+ * The attestation report as the command printed it, laid out so that a long
+ * line wraps readably in a narrow pane. Each line keeps its indentation and a
+ * wrapped line continues indented under it, not at the left margin; a bracketed
+ * list (the statuses a check counts) is kept whole, so it moves to the next line
+ * as one unit rather than breaking inside the brackets, and wraps between its
+ * items only when it is wider than the pane.
+ */
+function AttestationReport({ text }: { text: string }) {
+  const lines = text.replace(/\n$/, "").split("\n");
+  return (
+    <pre className="detection-attestation" data-testid="attestation-report">
+      {lines.map((line, i) => {
+        const indent = line.length - line.trimStart().length;
+        return (
+          <span
+            key={i}
+            className="detection-attestation-line"
+            // The line keeps its own leading spaces, so the text copies as
+            // printed; the hanging indent puts its continuation 4 characters
+            // further in.
+            style={{ paddingLeft: `${indent + 4}ch`, textIndent: `-${indent + 4}ch` }}
+          >
+            {line
+              .split(/(\[[^\]]*\])/)
+              .map((part, j) =>
+                j % 2 === 1 ? (
+                  <span key={j} className="detection-attestation-list">
+                    {part}
+                  </span>
+                ) : (
+                  part
+                ),
+              )}
+            {"\n"}
+          </span>
+        );
+      })}
+    </pre>
   );
 }
 

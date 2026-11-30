@@ -74,7 +74,8 @@ launch template, EBS volume, lifecycle hook) and `build_infer_service.go` (task 
 
 - **Deployment**: `BUILD_INFER_SERVICE` = TRUE/1. Then `INFER_ECR_REPO_ARN` and `INFER_IMAGE_TAG`
   are **required** — `log.Fatal` if absent. Tuning: `INFER_EC2_INSTANCE_TYPE` (default
-  `g6e.2xlarge`), `INFER_MEM_LIMIT_MB`, `INFER_ROOT_VOLUME_GB`, `INFER_DESIRED_COUNT`,
+  `g6e.2xlarge`), `INFER_MEM_LIMIT_MB`, `INFER_ROOT_VOLUME_GB`, `INFER_DESIRED_COUNT` (an override: by default a new service is created at
+  0 and an existing one keeps its scale),
   `INFER_AMI_NAME`/`_OWNER`/`_ROOT_DEVICE`, `JETS_INFER_PORT`, and the `OLLAMA_*` variables.
 - **IAM / SG**: `InstanceRole` on the instances, `LifecycleLambdaRole` on the hook Lambda,
   `InstanceSG` on the ASG. Private-with-egress subnets, pinned to `AvailabilityZones()[0]`.
@@ -185,8 +186,102 @@ Terminal state reporting for every state machine.
 
 ## Purge Data Lambda (optional)
 
-Deletes sessions past the retention window.
+Deletes sessions past the retention window, and the agentic rows nothing still held stands for.
 
+- **What goes with a session**: every row of it, in every table, the detectors' readings of it
+  (`jetsapi.anomaly`) and shadow triage's verdicts on its runs (`jetsapi.run_finding`) included,
+  except its **input registrations**: its `jetsapi.input_registry` rows are **marked deleted**
+  (`deleted_at` set) and kept, so a run that read the session, live or archived, still resolves its
+  input (the schema provider of its main input, its client, org and object type), and a later
+  registration of a file it registered first is still known to be re-processing. A marked row is no
+  longer a registration: the *Data Registry* tab, a pipeline start, a resubmission and the purge's own
+  choice of sessions and tables read the view `jetsapi.input_registry_live`, the rows not marked. The
+  log counts them under `Session purge:` as `input_registry rows marked deleted`. On a database the
+  migration has not reached, where the column does not exist, they are deleted as before.
+  Its incidents are not deleted with it: a feed or process that keeps failing the same way has one
+  incident, on its first delivery or run, and later ones join it, so deleting the incident with its
+  first session would raise a second one for the same fault.
+- **What a session leaves**: for each file the session registered first, a row of
+  `jetsapi.purged_delivery` with the feed's table, the file key and that first registration's
+  arrival, written in the deletion's transaction by the purge and by a user's *Delete* alike. The
+  feed checks read it so that a later registration of the same file stays re-processing rather than
+  becoming the file's delivery (see
+  [Feed content checks](/docs/user/concepts/feed-content-checks/#what-counts-as-a-delivery-and-how-re-processing-is-reported)).
+  The log counts them under `Session purge:`, as first registrations of files recorded, and a dry
+  run counts the ones it would record. A reset of the domain tables empties the table.
+- **How long that record is kept**: **twice `RETENTION_DAYS`, counted from the file's first
+  arrival** (`first_arrival`, the arrival the feed checks read, not the time the row was written).
+  The first registration itself goes about one `RETENTION_DAYS` after the arrival, so the record
+  outlives it by about one more. Each run deletes the older rows, before the session deletions, and
+  logs `Purged N records of deleted first registrations from jetsapi.purged_delivery`; a dry run
+  logs the count and deletes nothing, and a database without the table is left alone. **Once a
+  file's record is gone, its earliest surviving registration, if any, is read as its delivery**: a
+  file re-sent, or re-processed, more than twice `RETENTION_DAYS` after its first delivery is judged
+  a new delivery. A row costs about 0.5 KB with its index (measured on PostgreSQL 16: 507 MB for a
+  million rows with file keys of about 120 characters); before 4.1.24 the rows were never deleted.
+- **When a marked registration goes**: once **no run refers to it**. Each run, after it purges the
+  archived runs older than 180 days, deletes every `input_registry` row marked deleted that no row of
+  `pipeline_execution_status` or `pipeline_execution_status_archive` names, by its session
+  (`input_session_id`), its key (`main_input_registry_key`) or among `merged_input_registry_keys`,
+  and logs `Purged N input_registry rows marked deleted that no run refers to`. So a marked row lasts
+  as long as the last run that read it, at most the archive's 180 days after that run was last
+  updated, and one no run read goes at the next run. A row not marked is never touched by this. One
+  statement does it, and no run can start from a marked row: a start and a resubmission read only
+  the live registrations, and a registration is marked only when its session's deletion commits,
+  after which a start that reads the session is refused. A dry run counts the rows in the
+  transaction it rolls back, after the archive purge it would make. A database without the column
+  has nothing marked, and the step does nothing.
+- **When a coordinator map goes**: its rows (`jetsapi.pipeline_coordinator_map`, `_map_items`,
+  `_lock`) go with the last of its sessions, never while a run of the map is pending or submitted.
+  After the session deletions, each run also deletes a map no session refers to (one whose first
+  step failed to register, having registered nothing) once it was registered more than
+  `RETENTION_DAYS` ago, and a lock whose map is gone, and logs `Purged N coordinator map rows and N
+  lock rows no session refers to`; a dry run counts them in the transaction it rolls back. See
+  [the coordinator map](/docs/install/planning/ingest-data-flow/) for the rule.
+- **When an incident goes**: after the sessions, in the same run, the purge deletes each incident no
+  session it stands for is still held: its own session is gone (no registration, run, input or
+  reading left) and no delivery or run still held is placed in it. Its hypotheses, remediations and
+  events go with it, one transaction per incident. A person's verdict goes with its incident, so
+  read verdicts before their incidents' sessions age out.
+- **The agent's audit trail** (`jetsapi.agent_audit`, `agent_run`, `approval_event`,
+  `change_proposal`) is kept by default. `AGENT_AUDIT_RETENTION_DAYS` sets a retention of its own:
+  whole runs of `agent_audit` whose latest row is older go, the append-only guard lifted for the
+  deletion and restored in the same transaction (the database user must own the table, or the
+  table is kept and the log says so); `agent_run` rows older, once their audit rows have gone; and
+  `approval_event` rows decided before it. `change_proposal` has no timestamp and is always kept.
+  A value that is not a whole number of days, 1 or more, refuses the run, recorded as the purge
+  job's failure, as a bad `RETENTION_DAYS` is.
+- **Table data on a clock of its own**: `DOMAIN_TABLES_RETENTION_DAYS` deletes a session's table
+  data earlier than the session, for an installation that keeps no member data longer than it must.
+  Unset or empty, it is `RETENTION_DAYS`, and the purge does what it did before the variable
+  existed. Set below `RETENTION_DAYS`, each run, after the session deletions and under the same
+  deadline, takes every registered session older than it and not deleted whole that run, and
+  deletes the session's rows from **every domain table** (each table named in
+  `input_registry.table_name`, the data a pipeline wrote and a file's staging table alike) and from
+  **`jetsapi.process_errors`**, whose rows carry the encoded rules session and messages that can
+  quote a value. One transaction per session; a session with a pending or submitted run on it, or
+  reading it, is left for the next run. **A profiled feed's claim rows are held until they are
+  summarised**: a session with rows in a table some feed profile names as its `claim_set.table` is
+  left for the next run, counted as held, while no `jetsapi.claim_set_summary` row names it and no
+  `feed_detect` run has ended ok since the session's last update; a `feed_detect` run that has, and
+  wrote no summary for it, never will, so the session is released. The hold never lasts past
+  `RETENTION_DAYS`, when the session is deleted whole as before, and an installation without the
+  agentic layer's summary table holds nothing. Everything else stays until `RETENTION_DAYS`: the session's
+  registration and input registry rows, its runs and their details, its agentic rows and the
+  summary the agentic layer keeps of a delivery (`jetsapi.claim_set_summary`, deleted with the
+  session). The session is then marked, `session_registry.table_data_purged_at`, shown as *Table
+  Data Purged At* on the *Session Registry* tab, and never selected again. A value above
+  `RETENTION_DAYS` is capped to it and the cap logged; a value that is not a whole number of days, 1
+  or more, refuses the run, recorded as the purge job's failure.
+- **What a short table-data clock costs**: no pipeline reads a table (its inputs are files, stages
+  and memory), so pipelines are unaffected. What reads the rows is people and reports: a report run
+  again on a session whose table data is gone, or a look at its rows from the Query Tool or the
+  *Process Errors* screen, finds none. Run a session's reports before its table data ages out.
+- **Dry run**: unless `PURGE_DRY_RUN` is exactly `false`, the purge logs what it would delete, the
+  table data, the incidents, the audit rows, the `purged_delivery` records, the archived runs and
+  the marked registrations included, and deletes nothing. The log opens with both
+  clocks, and has one line per table under `Session purge:`, `Table data purge:` (lines
+  `table data: N rows from T`, and the sessions held for a summary), `Incident retention:` and `Agent audit retention:`.
 - **Deployment**: `RETENTION_DAYS` non-empty. `PURGE_DATA_SCHEDULED_HOUR_UTC` sets the daily
   EventBridge cron hour, default 7 UTC.
 - **IAM / SG**: **own generated role** with `RdsSecret.GrantRead`; `VpcEndpointsSg` + `RdsAccessSg`;
@@ -276,6 +371,37 @@ Rotates all four secrets.
 - **Alarms** (`jetstore_alarms.go`): pipeline failures (`autoLoaderFailed`, `autoServerFailed`), ELB
   target response time / 5XX / unhealthy hosts, and RDS disk queue depth, CPU (above
   `JETS_CPU_UTILIZATION_ALARM_THRESHOLD` percent, default 60), serverless capacity and freeable memory. Each fires an SNS action only when `JETS_SNS_ALARM_TOPIC_ARN` is set.
+- **Lambda error alarms** (`AddLambdaErrorAlarms`, `jetstore_alarms.go`): one alarm on the `Errors`
+  metric of each Lambda that runs unattended and whose failure nothing else records, named
+  `<field>Errors` plus the stack suffix (`PurgeDataLambdaErrors`, for one). It fires on any error:
+  the sum is 1 or more in one period, and a period with no invocation does not count. These alarms
+  are for failures that leave no row in the database, because the Lambda stopped before reaching
+  it, at a setting it reads at start-up, or because the database itself was unreachable. The alarm
+  names the Lambda; its log group holds the error.
+
+  | Lambda | Triggered by | Period |
+  |---|---|---|
+  | `PurgeDataLambda` (only when `RETENTION_DAYS` is set) | the daily schedule | 1 hour |
+  | `SecretRotationLambda` | each secret's rotation schedule | 1 hour |
+  | `RegisterKeyV2Lambda` | S3 object events | 5 minutes |
+  | `SqsRegisterKeyLambda` (only when built) | the SQS queue | 5 minutes |
+  | `StatusUpdateLambda` | the state machines | 5 minutes |
+  | `InferLifecycleHookLambda` (only with the infer server) | an infer instance launching | 5 minutes |
+
+  A scheduled run that fails is retried twice by Lambda within a few minutes, so its period is an
+  hour: the run and its retries make one notification, and the alarm stays in `ALARM` for the rest
+  of the hour.
+
+  **Not alarmed, and why.** The compute pipes state machine runs its Lambdas (the sharding and
+  reducing starters, the node Lambdas, and the run-reports Lambda) under a catch that routes any
+  failure to the status update, which records it in `pipeline_execution_status`. An alarm on them
+  would notify on every routine pipeline failure, such as a bad input file. The status update is
+  alarmed instead: if it fails, nothing records the run's failure. The API Gateway Lambda has no
+  alarm because its caller receives the error.
+
+  **Set `JETS_SNS_ALARM_TOPIC_ARN`.** Without it these alarms, like the others, exist and change
+  state in the CloudWatch console but notify nobody, and a failure that left no row in the database
+  is then seen only by someone reading the Lambda's log.
 - **Bastion host**: built only when `BASTION_HOST_KEYPAIR_NAME` is set. Public subnet, SSH from
   `Peer_AnyIpv4()`, allowed to reach Aurora on 5432. Tagged PHI/PII `false`.
 - **Tagging**: `JETS_TAG_NAME_PHI` / `_PII` / `_DESCRIPTION` enable per-resource tags;
@@ -286,31 +412,41 @@ Rotates all four secrets.
 ## Agentic detection task (optional)
 
 The agentic layer's detectors and its shadow-mode triage, run daily
-(`stack/build_agentic_detect.go`). One Fargate task with two containers in order:
-`cbooter anomaly_detect -since 26h` writes `jetsapi.anomaly`, then
-`cbooter shadow_triage -since 26h` classifies the same runs, writes `jetsapi.incident` and
-`jetsapi.hypothesis` in shadow mode (nothing past `diagnosed`, nothing to `jetsapi.remediation`),
-and ends with its attestation that nothing acted.
+(`stack/build_agentic_detect.go`). One Fargate task with three containers in order:
+`cbooter anomaly_detect -since 26h` writes `jetsapi.anomaly` for the runs, then
+`cbooter feed_detect -since 26h` writes it for every client's feeds (see
+[Run the feed checks](/docs/install/how-to/run-the-feed-checks/)), then
+`cbooter shadow_triage -since 26h` classifies the runs and the sessions carrying a feed anomaly,
+writes `jetsapi.incident` and `jetsapi.hypothesis` in shadow mode (nothing past `diagnosed`, nothing
+to `jetsapi.remediation`), and ends with its attestation that nothing acted.
 
 - **Deployment**: `JETS_AGENTIC_DETECT_HOUR_UTC` set to an hour, 0 to 23; unset or empty builds
   nothing, and any other value stops the synth. 1024 MiB / 512 CPU. Image `JetStoreImage`, which
-  carries both binaries (`dockerfiles/Dockerfile.ui_service`). Both read the execution record and
-  write `jetsapi` only; the tables arrive with the apiserver's start-up migration.
-- **Order**: triage waits for the detectors to **complete**, not to succeed. Anomalies are
-  optional evidence to triage, so a detector failure costs corroboration and not the incidents. The
-  task's exit status is triage's.
+  carries the three binaries (`dockerfiles/Dockerfile.ui_service`). They read the execution record,
+  and `feed_detect` also reads the feeds' registrations and, in aggregate inside the database, each
+  delivery's claims; all three write `jetsapi` only. The tables arrive with the apiserver's start-up
+  migration.
+- **Tags**: because `feed_detect` reads member-level tables, the task definition carries the PHI and
+  PII tags set to `true`, and a description, when `JETS_TAG_NAME_PHI`, `JETS_TAG_NAME_PII` and
+  `JETS_TAG_NAME_DESCRIPTION` are set. The log group is not tagged: no command logs a member value.
+- **Order**: each container waits for the one before it to **complete**, not to succeed.
+  `feed_detect` exits non-zero when one feed's checks fail, after judging and writing the others.
+  Anomalies are optional evidence to triage, so a detector failure costs corroboration and not the
+  incidents. Triage runs last so that the day's feed anomalies become incidents the same day. The
+  task's exit status is triage's; a detector's failure is on its own row of the Detection screen.
 - **Window**: 26 hours on a daily schedule, overlapping on purpose. Both commands are idempotent
   over the overlap: an anomaly is written once per detector generation, and an incident is keyed
-  on its session and locus.
+  on its session and locus. The feed checks read every client; a feed with no profile is reported
+  as not judged.
 - **IAM / SG**: `EcsTaskExecutionRole` + `EcsTaskRole`, the RDS secret as `JETS_DSN_JSON_VALUE`;
   an events role generated for the rule's `ecs:RunTask`; `VpcEndpointsSg` + `RdsAccessSg`;
   isolated subnets, no public IP.
-- **Security**: `ReadonlyRootFilesystem: true` on both containers. No workspace is copied:
-  cbooter requires no `WORKSPACES_*` variable for these two commands (`needsWorkspace`,
+- **Security**: `ReadonlyRootFilesystem: true` on every container. No workspace is copied:
+  cbooter requires no `WORKSPACES_*` variable for these three commands (`needsWorkspace`,
   `jets/cmds/cbooter/main.go`).
 - **Running it now**: the IDE's **Detection** screen (gated on `agent_supervision`) has *Run
   detection now*, which starts this task through the apiserver with a window of 26 hours to 90
-  days, and lists every recorded run (`jetsapi.agentic_detection_run`, written by the two commands
+  days, and lists every recorded run (`jetsapi.agentic_detection_run`, written by the three commands
   themselves) with what each found, and what ECS says about a task that has not recorded its end.
   For that the stack sets `JETS_AGENTIC_DETECT_*` on the UI container and grants the shared
   `EcsTaskRole` `ecs:RunTask` on this task definition in this cluster, `ecs:DescribeTasks` on

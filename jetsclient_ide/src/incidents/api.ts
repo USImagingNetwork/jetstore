@@ -21,7 +21,8 @@
  * ## Two taxonomies, and neither screen may show one without the other
  *
  * JetStore's execution record supports a taxonomy of
- * **locus** — where in the record the evidence sits, nine values — and does not
+ * **locus** — where in the record the evidence sits: nine positions in a run's
+ * record and two in a feed's deliveries — and does not
  * support a taxonomy of **cause** below the level of a hypothesis. The incident
  * table puts both on the row and makes `classification` optional for that reason: a
  * required cause column would force a deterministic triage step to invent one.
@@ -80,7 +81,7 @@ export interface IncidentRow {
   runRef: string;
   /** RFC3339. */
   detectedAt: string;
-  /** One of the nine loci — where the evidence sits. Never empty. */
+  /** One of the loci — where the evidence sits. Never empty. */
   locus: string;
   /** One of the imported ten, or "" when nothing has claimed a cause. */
   classification: string;
@@ -93,6 +94,20 @@ export interface IncidentRow {
   confounders: string[];
   modelVersion: string;
   hypothesisCount: number;
+  /**
+   * The error code a per-record failure incident is for, sent **only where it
+   * is set**: an incident at any other locus, or one written before error
+   * codes, carries none. A code is built from the rule or operator that raised
+   * the rows and JetStore's own constants, never from a row's values, which is
+   * why it may be shown where a message may not.
+   */
+  errorCode?: string;
+  /**
+   * The job that failed, on a `job_failed` incident only: the process name of
+   * the job's row (`purge_data`, `register_keys`, or a workspace's custom
+   * Lambda). Sent **only where it is set**, as `errorCode` is.
+   */
+  job?: string;
 }
 
 /** Mirrors audit.Evidence — a value object, stored inline as jsonb. */
@@ -158,6 +173,260 @@ export interface HypothesisBasisRow {
 
 export interface IncidentDetail extends IncidentRow {
   hypotheses: HypothesisRow[];
+  /**
+   * A run incident's main input source: the client, org and object type its
+   * run's main input was registered under, part of its run condition's key.
+   * Sent **only where it is set**: absent on a feed incident, a job's failure,
+   * a run with no main input registration, and a run incident written before
+   * the source was part of the key.
+   */
+  mainInputSource?: MainInputSource;
+  /**
+   * A feed incident's summary, rendered on the server at read time by a fixed
+   * template from the incident's findings, the feed's declaration and the
+   * ranked readings. Absent on a run incident, and on a feed incident whose
+   * summary could not be rendered, when `summaryError` says why.
+   *
+   * **No model wrote it**, and the screen says so: a model's draft of the
+   * same summary is measured against this one and is never sent here.
+   */
+  summary?: IncidentSummaryText;
+  /** Why a feed incident carries no summary. */
+  summaryError?: string;
+  /**
+   * The inputs registered under the incident's session, files first: what the
+   * Pipeline Status screen finds the incident's runs by. Empty when the session
+   * registered nothing, or the registry could not be read; absent from a
+   * server older than this field.
+   */
+  inputs?: IncidentInput[];
+  /**
+   * A feed incident's condition: the run of consecutive deliveries of one feed
+   * with a finding at this locus, which the incident stands for. Read live by
+   * the server through the same resolver shadow triage writes by, so it lists
+   * the deliveries that joined since the incident was raised, which its basis
+   * cannot. Absent on a run incident, and on a feed incident no single feed's
+   * condition holds (`conditionNote` says why) or whose condition could not be
+   * read (`conditionError`); absent from a server older than this field.
+   */
+  condition?: IncidentCondition;
+  conditionNote?: string;
+  conditionError?: string;
+  /**
+   * A per-record failure incident's run: every error code its rows were given,
+   * most rows first, with the rows stored for each. Absent at any other locus
+   * and once the run is deleted.
+   *
+   * **The counts are a lower bound**: an operator stops storing rows at its
+   * maximum error count, so a run can have failed more records than it stored.
+   * **No message travels with them**: a message's tail can carry a record's
+   * values, and the run's Process Errors rows hold the text, under the
+   * apiserver's own permissions (`processErrorsPath`).
+   */
+  codes?: RunCodeCount[];
+  /**
+   * A run incident's run condition: the consecutive live runs of one process
+   * for one client with a finding at this locus (and, for per-record failures,
+   * this error code), read live by the server with the resolver shadow triage
+   * writes by. **Absent when the condition holds the incident's own run alone**,
+   * which is what every run incident was before run conditions; absent on a feed
+   * incident; `runConditionNote` says why a run incident has none, and
+   * `runConditionError` why it could not be read.
+   */
+  runCondition?: RunCondition;
+  runConditionNote?: string;
+  runConditionError?: string;
+  /**
+   * The incidents this incident's account names that have been purged: an
+   * incident raised after a person's verdict names the judged one, which the
+   * purge deletes once no session it stood for is still held. Absent when none
+   * is, and from a server older than this field.
+   */
+  purgedIncidents?: PurgedIncident[];
+}
+
+/** An incident the database no longer holds, named by another. */
+export interface PurgedIncident {
+  incidentId: string;
+  /** The session the incident was written on, which its id names. */
+  sessionId: string;
+  /** The database records that session's deletion. */
+  deleted: boolean;
+  /** What became of it, in a sentence, from the server. */
+  sentence: string;
+}
+
+/** One error code of a run, from `jetsapi.run_finding`. */
+export interface RunCodeCount {
+  code: string;
+  /** `present` when the code reports; `quiet` below its threshold, or a debug code. */
+  verdict: string;
+  /** Rows stored for the code in the run: a lower bound. */
+  storedRows: number;
+}
+
+/**
+ * The source of a run's main input: the client, org and object type of its
+ * main input registration. It is not the file's object type a list row shows,
+ * which is read from the file's staging record.
+ */
+export interface MainInputSource {
+  client: string;
+  org: string;
+  objectType: string;
+}
+
+/**
+ * A run incident's condition, from `runConditionPayload` in
+ * `jets/apiserver/api_agentic_run_condition.go`.
+ */
+export interface RunCondition {
+  client: string;
+  process: string;
+  locus: string;
+  /** Only where the condition is keyed on one; absent from an older server. */
+  source?: MainInputSource;
+  /** Only where the condition is keyed on one. */
+  errorCode?: string;
+  /**
+   * RFC3339: the start of the run the incident was written on, kept after that
+   * run is deleted.
+   */
+  firstSeen: string;
+  /** RFC3339: the start of its latest run still held, "" when none is. */
+  lastSeen: string;
+  /**
+   * The runs still held that are placed in this incident. **It falls as
+   * retention deletes runs**, so it counts what is still held, not every run the
+   * condition ever had.
+   */
+  runsHeld: number;
+  /** Every live run of the condition, those placed in a later incident included. */
+  conditionRuns: number;
+  /** The run the incident was written on is still held. */
+  ownRunHeld: boolean;
+  /** No later run of the process has its finding here absent. */
+  open: boolean;
+  /** The later run whose finding here is absent and that ended it; "" while open. */
+  endedBy: string;
+  /** In start order. */
+  runs: RunConditionRun[];
+}
+
+export interface RunConditionRun {
+  sessionId: string;
+  /** RFC3339. */
+  startTime: string;
+  /** For an error code: its rows stored in the run, a lower bound. */
+  storedRows?: number;
+}
+
+/**
+ * A feed incident's condition, from `conditionPayload` in
+ * `jets/apiserver/api_agentic_condition.go`.
+ */
+export interface IncidentCondition {
+  feed: string;
+  locus: string;
+  /** In the feed's delivery order. */
+  deliveries: ConditionDelivery[];
+  /** How many of the deliveries are placed in this incident. */
+  standsFor: number;
+  /** The feed's latest delivery carries a finding here. */
+  open: boolean;
+  /** The session after the last delivery, and why it ended the condition; "" while open. */
+  endedBy: string;
+  /** `no_finding`, `other_feed` or `day_boundary`; "" while open. */
+  end: string;
+  /** Part of it lies before the feed's earliest remaining registration. */
+  sameDay: boolean;
+  unordered: boolean;
+  shared: boolean;
+  /** The server's sentence for the condition, as the basis words it. */
+  described: string;
+  previous: PreviousIncident | null;
+}
+
+/** One delivery of a condition, and the incident the resolver places it in. */
+export interface ConditionDelivery {
+  sessionId: string;
+  /** "" for a session with a finding of the feed and no registration of it. */
+  fileKey: string;
+  registered: boolean;
+  /** RFC3339, "" when the session id is not a time. */
+  arrival: string;
+  firstDetectedAt: string;
+  detectors: string[];
+  /** `already_raised`, `join`, `write_here` or `raise_anchor`. */
+  placement: string;
+  /** "" when the delivery's incident is not written yet. */
+  incidentId: string;
+}
+
+/**
+ * The previous incident at the locus: on an earlier delivery of the same
+ * condition (a judged incident this one was raised after), or the incident of
+ * the feed's previous condition, which may not be written yet.
+ */
+export interface PreviousIncident {
+  inSameCondition: boolean;
+  incident: {
+    incidentId: string;
+    sessionId: string;
+    status: string;
+    /** A person's first verdict on it, or null. */
+    verdict: { toStatus: string; actor: string; transitionedAt: string } | null;
+  } | null;
+  condition: { deliveries: number; firstSessionId: string; lastSessionId: string } | null;
+}
+
+/** How a session belongs to an incident. */
+export type SessionIncidentHow = "own" | "condition" | "not_raised";
+
+/** One answer of `find_session_incidents`. */
+export interface SessionIncidentMatch {
+  /** The session asked for, or the input session of a run asked for. */
+  sessionId: string;
+  locus: string;
+  how: SessionIncidentHow;
+  /** "" when `how` is `not_raised`. */
+  incidentId: string;
+  incidentSessionId: string;
+  status: string;
+  /** The feed whose condition placed the session; "" for an own incident. */
+  feed: string;
+  /** For `not_raised`: where the condition's incident will be written. */
+  anchorSessionId: string;
+  /** The resolver's sentence, for a condition's placement. */
+  why: string;
+  /** Only where set: the error code of a per-record failure's incident. */
+  errorCode?: string;
+  /** Only for a run condition's placement: whose runs the condition is of. */
+  process?: string;
+  client?: string;
+}
+
+export interface SessionIncidents {
+  sessionId: string;
+  /** The input sessions of the pipeline runs whose own session was asked for. */
+  inputSessions: string[];
+  matches: SessionIncidentMatch[];
+}
+
+/** One input registered under an incident's session, from `jetsapi.input_registry`. */
+export interface IncidentInput {
+  fileKey: string;
+  /** `file`, or `domain_table`. */
+  sourceType: string;
+}
+
+/** A rendered summary, and what rendered it. */
+export interface IncidentSummaryText {
+  text: string;
+  /** Always the template's name; see `IncidentDetail.summary`. */
+  renderedBy: string;
+  /** Assertions of the template the incident did not satisfy; usually empty. */
+  violations: string[];
 }
 
 /**
@@ -284,10 +553,48 @@ export class IncidentStateConflictError extends ApiError {
   }
 }
 
+/**
+ * A row of the incident list: the incident, with what the list adds to it.
+ *
+ * `client` is the registration of the incident's session, "" when no registry
+ * names it (a purged session, say). `objectType` is the file object type: the
+ * object type of the session's file (a run's main input file, or the delivered
+ * file) from its staging record, "" when the file has no staging record or no
+ * registration remains. It is not the domain key a `MainInputSource` names. `count`, `firstSeen`
+ * and `lastSeen` are what the incident stands for: for a feed incident, the
+ * deliveries its condition places in it, dated by arrival
+ * (`fromCondition`); for a run incident, the runs of its run condition still
+ * held and placed in it, from the run it was written on to the latest
+ * (`fromRunCondition`), a count that falls as retention deletes runs; for any
+ * other, its own session, counted once.
+ */
+export interface ListedIncident extends IncidentRow {
+  client: string;
+  objectType: string;
+  /** RFC3339. */
+  firstSeen: string;
+  /** RFC3339. */
+  lastSeen: string;
+  count: number;
+  fromCondition: boolean;
+  /** Absent from a server older than run conditions. */
+  fromRunCondition?: boolean;
+}
+
+/** One page of a supervision list: which rows, and the IDE's client filter. */
+export interface ListPage {
+  limit: number;
+  offset: number;
+  /** "" for every client. */
+  client: string;
+}
+
 export interface IncidentList {
-  incidents: IncidentRow[];
+  incidents: ListedIncident[];
+  /** How many incidents the filters keep, across every page. */
+  total: number;
   statuses: string[];
-  /** The nine, from the server. See `locusGloss` for why it is not a constant here. */
+  /** The loci, from the server. See `LOCUS_GLOSS` for why they are not a constant here. */
   loci: string[];
   incidentStatuses: string[];
 }
@@ -310,18 +617,49 @@ export class DeploymentNotMigratedError extends ApiError {
   }
 }
 
+/**
+ * Thrown when the server answers 410 on `get_incident`: the incident is not in
+ * the database, and neither is the session it was written on. The purge deletes
+ * an incident once no session it stood for is still held, so a link to one (a
+ * proposal it prompted, a later incident's account) lands here, and the screen
+ * says it was purged rather than failing. The message is the server's sentence.
+ */
+export class IncidentPurgedError extends ApiError {
+  constructor(message: string) {
+    super(message, 410);
+    this.name = "IncidentPurgedError";
+  }
+}
+
 export class IncidentsApi {
   constructor(private readonly api: ApiClient) {}
 
-  async list(statuses: string[] = []): Promise<IncidentList> {
+  async list(statuses: string[] = [], page?: ListPage): Promise<IncidentList> {
     return this.wrap(
-      this.api.agentic<IncidentList>({ action: "list_incidents", statuses }),
+      this.api.agentic<IncidentList>({ action: "list_incidents", statuses, ...page }),
     );
   }
 
   async get(incidentId: string): Promise<IncidentDetailResponse> {
     return this.wrap(
       this.api.agentic<IncidentDetailResponse>({ action: "get_incident", incidentId }),
+    );
+  }
+
+  /**
+   * The incidents a session belongs to: its own, and, for a later delivery of
+   * a feed's standing condition, which has none of its own, the condition's
+   * incident on another delivery. A pipeline run's session brings its input
+   * sessions with it.
+   *
+   * **The join is the server's, never this file's.** Which incident a delivery
+   * joined is derived on the server by the resolver shadow triage writes by, and
+   * nothing records it; a second reading of the rule here would be a second
+   * answer that could disagree with the first.
+   */
+  async findSessionIncidents(sessionId: string): Promise<SessionIncidents> {
+    return this.wrap(
+      this.api.agentic<SessionIncidents>({ action: "find_session_incidents", sessionId }),
     );
   }
 
@@ -370,9 +708,22 @@ export class IncidentsApi {
       if (err instanceof ApiError && err.status === 503) {
         throw new DeploymentNotMigratedError(err.message);
       }
+      if (err instanceof ApiError && err.status === 410) {
+        throw new IncidentPurgedError(err.message);
+      }
       throw err;
     }
   }
+}
+
+/**
+ * Where a session's Process Errors rows are read: the per-record failures with
+ * their messages, under the apiserver's own permissions. An incident links
+ * there rather than quoting a message, because a message's tail can carry a
+ * record's values.
+ */
+export function processErrorsPath(sessionId: string): string {
+  return `/processErrors/${encodeURIComponent(sessionId)}`;
 }
 
 /** The capability the server requires for every action on this endpoint. */
@@ -408,9 +759,9 @@ export function vocabLabel(value: string): string {
  * What a locus is, and what the record cannot see about it, in one
  * line each.
  *
- * **This is a gloss and not a vocabulary.** The nine values arrive from the
+ * **This is a gloss and not a vocabulary.** The values arrive from the
  * server with every list, and this table is looked up by value: a locus with no
- * entry renders with its bare label and no gloss, so a tenth value added by a
+ * entry renders with its bare label and no gloss, so a value added by a
  * regeneration degrades rather than disappears. Nothing here authorises
  * anything — the argument `ProposalsScreen` makes about its filter constants,
  * one step weaker still.
@@ -421,7 +772,7 @@ export function vocabLabel(value: string): string {
  * first time. A vocabulary that looks like a cause taxonomy will be read as one
  * unless something on the page says what it is not.
  */
-export const LOCUS_GLOSS: Record<string, { meaning: string; cannotSee: string }> = {
+export const LOCUS_GLOSS: Record<string, { meaning: string; cannotSee: string; label?: string }> = {
   run_not_started: {
     meaning: "The run header is terminal and no worker row was ever written.",
     cannotSee: "Whether the configuration was read at all — a failure at sharding validation leaves no config row either.",
@@ -458,7 +809,44 @@ export const LOCUS_GLOSS: Record<string, { meaning: string; cannotSee: string }>
     meaning: "An output location names a destination the data is not at.",
     cannotSee: "The difference between absent and superseded: a later run of the same session overwrites the prefix.",
   },
+  // The two delivery loci are positions in a feed's deliveries rather than in a
+  // run, so their glosses say which feed and which session they hang on.
+  delivery_overdue: {
+    label: "Delivery overdue",
+    meaning:
+      "No delivery of the feed arrived within its declared cadence. The session is the feed's last delivery, the one after which nothing came.",
+    cannotSee: "Whether the supplier sent nothing or sent it somewhere JetStore does not look, or whether the declared cadence is itself out of date.",
+  },
+  delivery_departs_profile: {
+    label: "Delivery departs from profile",
+    meaning:
+      "A delivery that arrived departs from what the feed's profile declares: its size, freshness, span of service dates, completeness, overlap with earlier deliveries, or a repeat of the last one.",
+    cannotSee: "Whether the delivery or the declaration is wrong: a departure from a profile nobody has revised is not a fault in the feed.",
+  },
+  // A job is not a pipeline: its failure is a row of its own, with no
+  // configuration and no input, and the incident names the job.
+  job_failed: {
+    meaning:
+      "A JetStore job, or a workspace's custom Lambda, recorded a failure: the purge, file registration, or another job that is not a pipeline run.",
+    cannotSee: "Anything beyond the job's own error text, and a failure the job could not record, such as one where it could not reach the database.",
+  },
+  // A run position appended after the job's: the run read nothing, so the
+  // steps after sharding never ran, and step_never_started is set aside on it.
+  main_input_empty: {
+    meaning:
+      "The run's main input held no records: its sharding step completed on every worker and read 0 records, so no later step ran.",
+    cannotSee: "Whether an empty file is wrong: some feeds send one on days with nothing to send, which the feed's profile may declare.",
+  },
 };
+
+/**
+ * A locus's label for the screen: the gloss's own where it has one, and the
+ * value made readable otherwise. The two delivery loci carry one because
+ * *departs profile* reads as a typo.
+ */
+export function locusLabel(value: string): string {
+  return LOCUS_GLOSS[value]?.label ?? vocabLabel(value);
+}
 
 /**
  * The statuses that describe an incident nobody has finished with.

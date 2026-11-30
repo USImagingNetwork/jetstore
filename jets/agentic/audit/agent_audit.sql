@@ -341,9 +341,9 @@ CREATE INDEX IF NOT EXISTS anomaly_detector_idx
 -- stmt
 -- What triage concluded.
 --
--- **Two taxonomies, on purpose.** incident_locus is where in the execution record
--- the evidence sits -- nine values, each a predicate over jetsapi with no free-text
--- parsing -- and classification is what produced the failure, the proposal's own ten.
+-- **Two taxonomies, on purpose.** incident_locus is where in the record the evidence
+-- sits -- nine positions in a run's execution record and two in a feed's deliveries,
+-- each a predicate over jetsapi with no free-text parsing -- and classification is what produced the failure, the proposal's own ten.
 -- The triage design's reading is that the record supports the first and does not
 -- support the second below the level of a hypothesis: three of the ten classes have no
 -- substrate in JetStore at all and four are evidenced only coarsely. Carrying both is
@@ -356,7 +356,7 @@ CREATE INDEX IF NOT EXISTS anomaly_detector_idx
 -- so an incident identified below the session is one whose evidence set cannot
 -- be assembled by a join. incident_step_ref and incident_shard_ref are nullable
 -- because localisation is a property of an incident and not its identity: four of the
--- nine loci supply no step at all. An incident that sets incident_step_ref should
+-- nine run loci supply no step at all, and neither delivery locus does. An incident that sets incident_step_ref should
 -- carry step_label_ambiguous, cpipes_step_id being a stage location rather than a step
 -- identity -- which is why incident_confounders reuses the detector's vocabulary
 -- rather than opening a second one that would not compare.
@@ -405,7 +405,15 @@ CREATE TABLE IF NOT EXISTS jetsapi.incident (
   incident_shard_ref               bigint,
   incident_confounders             text[] NOT NULL,
   incident_model_version           text NOT NULL,
-  CONSTRAINT incident_locus_ck CHECK (incident_locus IN ('run_not_started', 'step_never_started', 'worker_not_terminated', 'worker_failed', 'sink_failed_under_completed_worker', 'rows_lost_silently', 'per_record_failures_reported', 'per_record_failures_unreportable', 'written_not_arrived')),
+  incident_error_code              text,
+  incident_client                  text,
+  incident_process_name            text,
+  incident_anchor_start_time       timestamp with time zone,
+  incident_source_client           text,
+  incident_source_org              text,
+  incident_source_object_type      text,
+  incident_feed                    text,
+  CONSTRAINT incident_locus_ck CHECK (incident_locus IN ('run_not_started', 'step_never_started', 'worker_not_terminated', 'worker_failed', 'sink_failed_under_completed_worker', 'rows_lost_silently', 'per_record_failures_reported', 'per_record_failures_unreportable', 'written_not_arrived', 'delivery_overdue', 'delivery_departs_profile', 'job_failed', 'main_input_empty')),
   CONSTRAINT incident_classification_ck
              CHECK (classification IS NULL OR classification IN ('source_delivery_failure', 'source_content_change', 'transport_failure', 'parse_failure', 'validation_breach', 'transformation_defect', 'infrastructure_failure', 'dependency_failure', 'capacity_or_cost_deviation', 'benign_variation')),
   CONSTRAINT incident_severity_ck CHECK (severity IN ('info', 'low', 'medium', 'high', 'critical')),
@@ -439,6 +447,42 @@ ALTER TABLE jetsapi.incident ADD COLUMN IF NOT EXISTS incident_confounders text[
 -- stmt
 ALTER TABLE jetsapi.incident ADD COLUMN IF NOT EXISTS incident_model_version text NOT NULL;
 -- stmt
+ALTER TABLE jetsapi.incident ADD COLUMN IF NOT EXISTS incident_error_code text;
+-- stmt
+ALTER TABLE jetsapi.incident ADD COLUMN IF NOT EXISTS incident_client text;
+-- stmt
+ALTER TABLE jetsapi.incident ADD COLUMN IF NOT EXISTS incident_process_name text;
+-- stmt
+ALTER TABLE jetsapi.incident ADD COLUMN IF NOT EXISTS incident_anchor_start_time timestamp with time zone;
+-- stmt
+ALTER TABLE jetsapi.incident ADD COLUMN IF NOT EXISTS incident_source_client text;
+-- stmt
+ALTER TABLE jetsapi.incident ADD COLUMN IF NOT EXISTS incident_source_org text;
+-- stmt
+ALTER TABLE jetsapi.incident ADD COLUMN IF NOT EXISTS incident_source_object_type text;
+-- stmt
+ALTER TABLE jetsapi.incident ADD COLUMN IF NOT EXISTS incident_feed text;
+-- stmt
+-- incident_locus_ck follows incident_locus's vocabulary onto a table created before the
+-- vocabulary last changed. See _replaced_vocabulary_check in the emitter.
+DO $$
+DECLARE
+  admitted text[];
+BEGIN
+  SELECT array(SELECT m[1]
+                 FROM regexp_matches(pg_get_constraintdef(c.oid), '''([a-z0-9_]+)''', 'g') AS m)
+    INTO admitted
+    FROM pg_constraint c
+   WHERE c.conrelid = 'jetsapi.incident'::regclass AND c.conname = 'incident_locus_ck';
+  IF admitted IS NULL
+     OR NOT (admitted @> ARRAY['run_not_started', 'step_never_started', 'worker_not_terminated', 'worker_failed', 'sink_failed_under_completed_worker', 'rows_lost_silently', 'per_record_failures_reported', 'per_record_failures_unreportable', 'written_not_arrived', 'delivery_overdue', 'delivery_departs_profile', 'job_failed', 'main_input_empty']::text[]
+             AND admitted <@ ARRAY['run_not_started', 'step_never_started', 'worker_not_terminated', 'worker_failed', 'sink_failed_under_completed_worker', 'rows_lost_silently', 'per_record_failures_reported', 'per_record_failures_unreportable', 'written_not_arrived', 'delivery_overdue', 'delivery_departs_profile', 'job_failed', 'main_input_empty']::text[]) THEN
+    ALTER TABLE jetsapi.incident
+      DROP CONSTRAINT IF EXISTS incident_locus_ck,
+      ADD CONSTRAINT incident_locus_ck CHECK (incident_locus IN ('run_not_started', 'step_never_started', 'worker_not_terminated', 'worker_failed', 'sink_failed_under_completed_worker', 'rows_lost_silently', 'per_record_failures_reported', 'per_record_failures_unreportable', 'written_not_arrived', 'delivery_overdue', 'delivery_departs_profile', 'job_failed', 'main_input_empty'));
+  END IF;
+END $$;
+-- stmt
 -- "What happened in this run", which is how an operator reaches an incident from a
 -- session id, and "what is open", which is how a supervision screen lists them.
 CREATE INDEX IF NOT EXISTS incident_session_idx
@@ -446,6 +490,183 @@ CREATE INDEX IF NOT EXISTS incident_session_idx
 -- stmt
 CREATE INDEX IF NOT EXISTS incident_status_idx
   ON jetsapi.incident (status, incident_detected_at);
+-- stmt
+-- "Which incidents stand for this run condition", which is how a run finding is placed:
+-- a run condition's incidents are found by their key (client, process name, locus and
+-- error code) and their position (the anchor run's start time), never by their session,
+-- so that an incident whose first run was deleted is still its condition's. Partial,
+-- because only an incident at a run locus written with run conditions carries a key.
+CREATE INDEX IF NOT EXISTS incident_run_condition_idx
+  ON jetsapi.incident (incident_client, incident_process_name, incident_locus, incident_anchor_start_time)
+  WHERE incident_client IS NOT NULL;
+-- stmt
+-- "Which incidents stand for this feed condition", the same lookup for a delivery locus: a
+-- feed condition's incidents are found by their key (the feed and the locus) and their
+-- position (the anchor delivery's arrival, its session id read as a time), so that an
+-- incident whose first delivery was deleted with its session is still its condition's.
+-- Partial, because only a feed incident written with keys carries one; one written before
+-- is found by its session, as every feed incident was.
+CREATE INDEX IF NOT EXISTS incident_feed_condition_idx
+  ON jetsapi.incident (incident_feed, incident_locus, incident_anchor_start_time)
+  WHERE incident_feed IS NOT NULL;
+-- stmt
+-- What triage found at each run locus of each run it classified, and for each error code
+-- at per_record_failures_reported: the verdict a run condition is read from.
+--
+-- **A run's findings are otherwise computed and never stored**: the shadow writer writes
+-- an incident for a present finding and nothing for an absent, quiet or not-evaluable
+-- one, and a run that joins a condition has no incident of its own. A run condition ends
+-- at a run whose finding is absent, and only a stored verdict can say which runs those
+-- were. So the writer stores every run locus's verdict for every run it classifies. It
+-- stores a verdict, not a join: which incident a run belongs to is derived on every read.
+--
+-- The key is (session_id, locus, error_code). error_code is '' at the eight run loci that
+-- have no code. At per_record_failures_reported the row with error_code '' is the locus
+-- as a whole (present, absent or not_evaluable), and there is one more row per code the
+-- run's process_errors rows were given, present or quiet. **A code with no row of its own
+-- on a run whose '' row is present or absent is absent for that run**; a run whose '' row
+-- is not_evaluable is not evaluable for every code; a run with no row is one triage never
+-- classified, which a condition skips.
+--
+-- **Added and upgraded, never retracted.** A row is inserted on a run's first
+-- classification and replaced only by a later verdict that says more (not_evaluable, then
+-- absent, then quiet, then present), so a classification that can see less, a purged
+-- worker record or a dropped table, cannot turn a condition's member into a gap. The rows
+-- are deleted with their session, by jets/sessionpurge, as the run's process_errors are:
+-- a deleted run is no position of any condition, so nothing reads its verdict.
+--
+-- stored_rows is the code's stored rows in the run, a lower bound because an operator
+-- instance stops storing rows at its max_error_count; null on the '' rows.
+CREATE TABLE IF NOT EXISTS jetsapi.run_finding (
+  session_id                       text NOT NULL,
+  locus                            text NOT NULL,
+  error_code                       text NOT NULL DEFAULT '',
+  verdict                          text NOT NULL,
+  stored_rows                      bigint,
+  classifier_ref                   text NOT NULL,
+  classified_at                    timestamp with time zone NOT NULL,
+  PRIMARY KEY (session_id, locus, error_code),
+  CONSTRAINT run_finding_locus_ck CHECK (locus IN ('run_not_started', 'step_never_started', 'worker_not_terminated', 'worker_failed', 'sink_failed_under_completed_worker', 'rows_lost_silently', 'per_record_failures_reported', 'per_record_failures_unreportable', 'written_not_arrived', 'delivery_overdue', 'delivery_departs_profile', 'job_failed', 'main_input_empty')),
+  CONSTRAINT run_finding_verdict_ck CHECK (verdict IN ('present', 'quiet', 'absent', 'not_evaluable')),
+  CONSTRAINT run_finding_code_ck
+             CHECK (error_code = '' OR locus = 'per_record_failures_reported'),
+  CONSTRAINT run_finding_quiet_ck
+             CHECK (verdict <> 'quiet' OR error_code <> '')
+);
+-- stmt
+-- run_finding_locus_ck follows locus's vocabulary onto a table created before the
+-- vocabulary last changed. See _replaced_vocabulary_check in the emitter.
+DO $$
+DECLARE
+  admitted text[];
+BEGIN
+  SELECT array(SELECT m[1]
+                 FROM regexp_matches(pg_get_constraintdef(c.oid), '''([a-z0-9_]+)''', 'g') AS m)
+    INTO admitted
+    FROM pg_constraint c
+   WHERE c.conrelid = 'jetsapi.run_finding'::regclass AND c.conname = 'run_finding_locus_ck';
+  IF admitted IS NULL
+     OR NOT (admitted @> ARRAY['run_not_started', 'step_never_started', 'worker_not_terminated', 'worker_failed', 'sink_failed_under_completed_worker', 'rows_lost_silently', 'per_record_failures_reported', 'per_record_failures_unreportable', 'written_not_arrived', 'delivery_overdue', 'delivery_departs_profile', 'job_failed', 'main_input_empty']::text[]
+             AND admitted <@ ARRAY['run_not_started', 'step_never_started', 'worker_not_terminated', 'worker_failed', 'sink_failed_under_completed_worker', 'rows_lost_silently', 'per_record_failures_reported', 'per_record_failures_unreportable', 'written_not_arrived', 'delivery_overdue', 'delivery_departs_profile', 'job_failed', 'main_input_empty']::text[]) THEN
+    ALTER TABLE jetsapi.run_finding
+      DROP CONSTRAINT IF EXISTS run_finding_locus_ck,
+      ADD CONSTRAINT run_finding_locus_ck CHECK (locus IN ('run_not_started', 'step_never_started', 'worker_not_terminated', 'worker_failed', 'sink_failed_under_completed_worker', 'rows_lost_silently', 'per_record_failures_reported', 'per_record_failures_unreportable', 'written_not_arrived', 'delivery_overdue', 'delivery_departs_profile', 'job_failed', 'main_input_empty'));
+  END IF;
+END $$;
+-- stmt
+-- One summary of one delivery of a profiled feed, which the five claim-set checks judge
+-- from, so they still judge once the claim rows are gone. Written by feed_detect before it
+-- judges (jets/agentic/observe/feed_claimset_summary.go, which says what each column holds
+-- and how), and later by a pipeline operator that computes the same row from its records.
+-- **No column holds a member, a claim key, an amount, or a date of a delivery with fewer
+-- distinct members than the run's minimum**: the dates of such a delivery are the first of
+-- their month, and a delivery with fewer distinct keys than that minimum keeps no
+-- fingerprint and no sketch, because the fingerprint of one claim is that claim's hash.
+--
+-- The key set is hashed by the one rule in jets/keyset: key_fingerprint is the sum of the
+-- distinct keys' hashes modulo 2^64, stored as the bigint of the same 64 bits, and
+-- key_sketch a HyperLogLog of 2^14 registers packed 6 bits each, 12,288 bytes.
+--
+-- delivery_session_id is the delivery's registration session, which its anomalies are
+-- keyed on; session_id is the session whose rows were read, a pipeline run's as a rule, and
+-- the row is deleted with it by both deletion paths, not with the session's table data.
+-- key_columns, service_date_column and member_column are the declaration the row was
+-- computed under, so a profile that changes them makes the row stale rather than wrong.
+-- lag_exceeds and out_of_span_count are decided on the exact days against the declaration
+-- named beside them, at summary time. claim_set_judged_at is when a feed_detect run that
+-- writes first judged the delivery from this row, null until one has: a window run also
+-- judges the deliveries before its window that no run has judged, as a delivery whose
+-- claims were mapped after the run whose window held it. computed_by is the path that
+-- computed the row: database, feed_detect's statement over the claim-set table, or
+-- pipeline, the claim_set_summary operator over a pipeline's records. The two checks that
+-- compare a delivery with its predecessor do not compare rows computed by different paths.
+CREATE TABLE IF NOT EXISTS jetsapi.claim_set_summary (
+  table_name                       text NOT NULL,
+  delivery_session_id              text NOT NULL,
+  session_id                       text NOT NULL,
+  client                           text NOT NULL,
+  summary_version                  integer NOT NULL,
+  summarised_at                    timestamp with time zone NOT NULL,
+  key_columns                      text[] NOT NULL,
+  service_date_column              text NOT NULL,
+  member_column                    text NOT NULL,
+  row_count                        bigint NOT NULL,
+  distinct_key_count               bigint NOT NULL,
+  member_count                     bigint NOT NULL,
+  dated_row_count                  bigint NOT NULL,
+  newest_service_date              date,
+  oldest_service_date              date,
+  dates_in_months                  boolean NOT NULL,
+  span_days                        bigint,
+  lag_exceeds                      boolean,
+  lag_declared_days                integer,
+  out_of_span_count                bigint,
+  span_declared_days               integer,
+  service_date_histogram           jsonb,
+  present_counts                   jsonb NOT NULL,
+  key_fingerprint                  bigint,
+  key_sketch                       bytea,
+  claim_set_judged_at              timestamp with time zone,
+  computed_by                      text NOT NULL DEFAULT 'database',
+  PRIMARY KEY (table_name, delivery_session_id),
+  CONSTRAINT claim_set_summary_sketch_ck
+             CHECK (key_sketch IS NULL OR octet_length(key_sketch) = 12288),
+  CONSTRAINT claim_set_summary_computed_by_ck
+             CHECK (computed_by IN ('database', 'pipeline'))
+);
+-- stmt
+-- claim_set_judged_at on a table created before it: added once, and every row there then
+-- marked judged at its summarised_at. Those rows were written by runs that judged only their
+-- window, so which of them were judged is not recorded; marking them all keeps the first
+-- runs after the upgrade from judging history as late, including any file whose first
+-- registration a purge deleted before the deletion recorded it (jetsapi.purged_delivery).
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_attribute
+                  WHERE attrelid = 'jetsapi.claim_set_summary'::regclass
+                    AND attname = 'claim_set_judged_at' AND NOT attisdropped) THEN
+    ALTER TABLE jetsapi.claim_set_summary ADD COLUMN claim_set_judged_at timestamp with time zone;
+    UPDATE jetsapi.claim_set_summary SET claim_set_judged_at = summarised_at;
+  END IF;
+END
+$$;
+-- stmt
+-- computed_by on a table created before it: added once, its default giving every row there
+-- database, since feed_detect was the only writer before the pipeline operator.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_attribute
+                  WHERE attrelid = 'jetsapi.claim_set_summary'::regclass
+                    AND attname = 'computed_by' AND NOT attisdropped) THEN
+    ALTER TABLE jetsapi.claim_set_summary ADD COLUMN computed_by text NOT NULL DEFAULT 'database';
+    ALTER TABLE jetsapi.claim_set_summary ADD CONSTRAINT claim_set_summary_computed_by_ck
+      CHECK (computed_by IN ('database', 'pipeline'));
+  END IF;
+END
+$$;
+-- stmt
+CREATE INDEX IF NOT EXISTS claim_set_summary_session_idx
+  ON jetsapi.claim_set_summary (session_id);
 -- stmt
 -- One ranked causal hypothesis for an incident, emitted with the table above.
 --
@@ -470,7 +691,7 @@ CREATE INDEX IF NOT EXISTS incident_status_idx
 -- for neither.
 --
 -- hypothesis_locus is constrained by the SAME vocabulary incident_locus is: the CHECK
--- below interpolates the one 'run_not_started', 'step_never_started', 'worker_not_terminated', 'worker_failed', 'sink_failed_under_completed_worker', 'rows_lost_silently', 'per_record_failures_reported', 'per_record_failures_unreportable', 'written_not_arrived' the emitter builds from M.IncidentLocus, so there is
+-- below interpolates the one 'run_not_started', 'step_never_started', 'worker_not_terminated', 'worker_failed', 'sink_failed_under_completed_worker', 'rows_lost_silently', 'per_record_failures_reported', 'per_record_failures_unreportable', 'written_not_arrived', 'delivery_overdue', 'delivery_departs_profile', 'job_failed', 'main_input_empty' the emitter builds from M.IncidentLocus, so there is
 -- no second list to drift. It is required because the ranker's headline finding was that
 -- 20 of 29 model-generated hypotheses sat at loci triage did not find present -- and
 -- without this column a hypothesis raised at an absent locus is indistinguishable in
@@ -502,7 +723,7 @@ CREATE TABLE IF NOT EXISTS jetsapi.hypothesis (
   basis                            jsonb NOT NULL,
   CONSTRAINT hypothesis_cause_category_ck
              CHECK (cause_category IS NULL OR cause_category IN ('source_delivery_failure', 'source_content_change', 'transport_failure', 'parse_failure', 'validation_breach', 'transformation_defect', 'infrastructure_failure', 'dependency_failure', 'capacity_or_cost_deviation', 'benign_variation')),
-  CONSTRAINT hypothesis_locus_ck CHECK (hypothesis_locus IN ('run_not_started', 'step_never_started', 'worker_not_terminated', 'worker_failed', 'sink_failed_under_completed_worker', 'rows_lost_silently', 'per_record_failures_reported', 'per_record_failures_unreportable', 'written_not_arrived'))
+  CONSTRAINT hypothesis_locus_ck CHECK (hypothesis_locus IN ('run_not_started', 'step_never_started', 'worker_not_terminated', 'worker_failed', 'sink_failed_under_completed_worker', 'rows_lost_silently', 'per_record_failures_reported', 'per_record_failures_unreportable', 'written_not_arrived', 'delivery_overdue', 'delivery_departs_profile', 'job_failed', 'main_input_empty'))
 );
 -- stmt
 ALTER TABLE jetsapi.hypothesis ADD COLUMN IF NOT EXISTS hypothesis_incident_ref text NOT NULL;
@@ -522,6 +743,26 @@ ALTER TABLE jetsapi.hypothesis ADD COLUMN IF NOT EXISTS contradicting_evidence j
 ALTER TABLE jetsapi.hypothesis ADD COLUMN IF NOT EXISTS hypothesis_locus text NOT NULL;
 -- stmt
 ALTER TABLE jetsapi.hypothesis ADD COLUMN IF NOT EXISTS basis jsonb NOT NULL;
+-- stmt
+-- hypothesis_locus_ck follows hypothesis_locus's vocabulary onto a table created before the
+-- vocabulary last changed. See _replaced_vocabulary_check in the emitter.
+DO $$
+DECLARE
+  admitted text[];
+BEGIN
+  SELECT array(SELECT m[1]
+                 FROM regexp_matches(pg_get_constraintdef(c.oid), '''([a-z0-9_]+)''', 'g') AS m)
+    INTO admitted
+    FROM pg_constraint c
+   WHERE c.conrelid = 'jetsapi.hypothesis'::regclass AND c.conname = 'hypothesis_locus_ck';
+  IF admitted IS NULL
+     OR NOT (admitted @> ARRAY['run_not_started', 'step_never_started', 'worker_not_terminated', 'worker_failed', 'sink_failed_under_completed_worker', 'rows_lost_silently', 'per_record_failures_reported', 'per_record_failures_unreportable', 'written_not_arrived', 'delivery_overdue', 'delivery_departs_profile', 'job_failed', 'main_input_empty']::text[]
+             AND admitted <@ ARRAY['run_not_started', 'step_never_started', 'worker_not_terminated', 'worker_failed', 'sink_failed_under_completed_worker', 'rows_lost_silently', 'per_record_failures_reported', 'per_record_failures_unreportable', 'written_not_arrived', 'delivery_overdue', 'delivery_departs_profile', 'job_failed', 'main_input_empty']::text[]) THEN
+    ALTER TABLE jetsapi.hypothesis
+      DROP CONSTRAINT IF EXISTS hypothesis_locus_ck,
+      ADD CONSTRAINT hypothesis_locus_ck CHECK (hypothesis_locus IN ('run_not_started', 'step_never_started', 'worker_not_terminated', 'worker_failed', 'sink_failed_under_completed_worker', 'rows_lost_silently', 'per_record_failures_reported', 'per_record_failures_unreportable', 'written_not_arrived', 'delivery_overdue', 'delivery_departs_profile', 'job_failed', 'main_input_empty'));
+  END IF;
+END $$;
 -- stmt
 -- "The ranking for this incident, in order", which is the only way a human reads
 -- hypotheses and is not answerable from the primary key.

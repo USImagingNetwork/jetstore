@@ -204,12 +204,17 @@ WHERE input_rdf_type = entity_rdf_type
 -- table gains one. A column added to pipeline_execution_status goes in the
 -- archive's definition (jets_schema.json), in both lists here, and in
 -- statusColumns in jets/sessionpurge, whose test fails until the three agree.
+-- The view is dropped first: CREATE OR REPLACE VIEW may only add columns at the
+-- end, and a new status column goes before archived_at.
+DROP VIEW IF EXISTS jetsapi.pipeline_execution_history;
 CREATE OR REPLACE VIEW jetsapi.pipeline_execution_history AS
 SELECT
   key, pipeline_config_key, main_input_registry_key, main_input_file_key,
   merged_input_registry_keys, client, process_name, main_object_type, input_session_id, request_id,
   session_id, source_period_key, status, failure_details, user_email, start_time, last_update,
   failure_class, failure_source, workspace_name, workspace_version,
+  main_input_records_count, input_span_days, input_core_span_days, dropped_records_count,
+  skipped_steps,
   NULL::timestamp AS archived_at, NULL::text AS archive_reason
 FROM jetsapi.pipeline_execution_status
 UNION ALL
@@ -218,8 +223,32 @@ SELECT
   merged_input_registry_keys, client, process_name, main_object_type, input_session_id, request_id,
   session_id, source_period_key, status, failure_details, user_email, start_time, last_update,
   failure_class, failure_source, workspace_name, workspace_version,
+  main_input_records_count, input_span_days, input_core_span_days, dropped_records_count,
+  skipped_steps,
   archived_at, archive_reason
 FROM jetsapi.pipeline_execution_status_archive
+;
+
+-- input_registry_live: the live registrations, those of jetsapi.input_registry
+-- whose deleted_at is NULL. A session's deletion (jets/sessionpurge) marks its
+-- registrations deleted rather than deleting them, so the table keeps them for
+-- the readers of what a run read (its input's schema_provider_json, its source)
+-- and of whether a file arrived before. A reader of the registrations that exist
+-- now, a screen listing them or a pipeline start choosing one, reads this view;
+-- jets/inputregistry.LiveRelation names it, or the table on a database the
+-- migration has not reached. Writers write the table.
+-- The column list is explicit, so the view's columns never shift when the
+-- table gains one: a column added to input_registry in jets_schema.json is
+-- added here too, and TestInputRegistryLiveColumns (jets/update_db) fails until
+-- it is. deleted_at is not selected, since it is NULL on every row here. The
+-- view is dropped first, so a column added to the list may go anywhere in it.
+DROP VIEW IF EXISTS jetsapi.input_registry_live;
+CREATE OR REPLACE VIEW jetsapi.input_registry_live AS
+SELECT
+  key, client, org, object_type, file_key, source_period_key, table_name, source_type,
+  schema_provider_json, request_id, session_id, user_email, last_update
+FROM jetsapi.input_registry
+WHERE deleted_at IS NULL
 ;
 
 -- session_registry_view: the Home screen's Session Registry tab. One row per
@@ -244,6 +273,10 @@ FROM jetsapi.pipeline_execution_status_archive
 --                 Key Date filters compare (2026-11-12); NULL for a
 --                 tombstone and for a period whose day is 0, the value an
 --                 unparseable day takes, so the column never raises.
+--   table_data_purged_at  session_registry's, last because it was added to
+--                 the table after the view was deployed (2026-11-26): when the
+--                 purge deleted the session's table data on
+--                 DOMAIN_TABLES_RETENTION_DAYS; NULL for a tombstone.
 -- Columns are only ever appended: CREATE OR REPLACE VIEW cannot drop, rename or
 -- reorder a column of a view already deployed, so a column the tab stops showing
 -- stays in the view (object_type, since the tab replaced Domain Key with the
@@ -261,7 +294,8 @@ SELECT
   sd.requested_by AS deletion_requested_by, sd.requested_at AS deletion_requested_at,
   sp.year, sp.month, sp.day,
   CASE WHEN sp.year BETWEEN 1 AND 9999 AND sp.month BETWEEN 1 AND 12 AND sp.day BETWEEN 1 AND 31
-    THEN make_date(sp.year, sp.month, 1) + (sp.day - 1) END AS file_key_date
+    THEN make_date(sp.year, sp.month, 1) + (sp.day - 1) END AS file_key_date,
+  sr.table_data_purged_at
 FROM jetsapi.session_registry sr
 CROSS JOIN LATERAL (
   SELECT min(i.object_type) AS object_type, min(i.file_key) AS file_key
@@ -279,7 +313,8 @@ SELECT
   NULL::text AS object_type, NULL::text AS file_key, NULL::text AS process_name, NULL::text AS status,
   sd.status AS deletion_status, sd.reason AS deletion_reason,
   sd.requested_by AS deletion_requested_by, sd.requested_at AS deletion_requested_at,
-  spm.year, spm.month, NULL::integer AS day, NULL::date AS file_key_date
+  spm.year, spm.month, NULL::integer AS day, NULL::date AS file_key_date,
+  NULL::timestamptz AS table_data_purged_at
 FROM jetsapi.session_deletion sd
 CROSS JOIN LATERAL (
   SELECT min(p.year) AS year, min(p.month) AS month
@@ -360,7 +395,8 @@ ON CONFLICT DO NOTHING;
 -- process_config define jetstore internal processes:
 -- JetsLoader: process to load files into jetstore staging table (replacement of loader)
 -- Note: process_name must be unique.
-DELETE FROM jetsapi.process_config WHERE process_name IN ('Jets_Loader', 'Embed_Input_Parts');
+-- Each is inserted on its process_name and keeps its key from one run to the next, as a row that is
+-- deleted and inserted again would not: a client's pipeline configurations hold the key (2026-11-29).
 INSERT INTO jetsapi.process_config 
 (key, process_name, main_rules, is_rule_set, devmode_code, 
 state_machine_name, input_rdf_types, output_tables, user_email) VALUES
@@ -382,11 +418,15 @@ state_machine_name, input_rdf_types, output_tables, user_email) VALUES
   '{owl:Thing}',                            -- input_rdf_types
   '{}',                                     -- output_tables
   'admin')                                  -- user_email
-ON CONFLICT DO NOTHING
+ON CONFLICT (process_name) DO UPDATE SET main_rules = EXCLUDED.main_rules, is_rule_set = EXCLUDED.is_rule_set,
+  devmode_code = EXCLUDED.devmode_code, state_machine_name = EXCLUDED.state_machine_name,
+  input_rdf_types = EXCLUDED.input_rdf_types, output_tables = EXCLUDED.output_tables, user_email = EXCLUDED.user_email
 ;
 
 -- Table process_input
-DELETE FROM jetsapi."process_input" WHERE "client" IN ('Any', 'JetsA');
+-- Each is inserted on the columns of its unique constraint and keeps its key from one run to the next,
+-- as a row that is deleted and inserted again would not: pipeline configurations hold the key
+-- (2026-11-29).
 INSERT INTO jetsapi."process_input" 
 (key, client, org, object_type, table_name, source_type, lookback_periods, 
 entity_rdf_type, key_column, status, user_email) VALUES
@@ -412,7 +452,8 @@ entity_rdf_type, key_column, status, user_email) VALUES
   NULL,                       -- key_column
   'created',                  -- status
   'system')                   -- user_email
-ON CONFLICT DO NOTHING;
+ON CONFLICT (client, object_type, source_type, table_name, entity_rdf_type, lookback_periods) DO UPDATE SET
+  org = EXCLUDED.org, key_column = EXCLUDED.key_column, status = EXCLUDED.status, user_email = EXCLUDED.user_email;
 
 -- Table pipeline_config
 DELETE FROM jetsapi."pipeline_config" WHERE "client" IN ('Any', 'JetsA');

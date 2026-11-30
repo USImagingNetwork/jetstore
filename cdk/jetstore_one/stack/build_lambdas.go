@@ -20,7 +20,7 @@ import (
 
 func (jsComp *JetStoreStackComponents) BuildLambdas(scope constructs.Construct, stack awscdk.Stack, props *JetstoreOneStackProps) {
 	// -----------------------------------------------
-	// Define the Status Update lambda, used in jsComp.ServerSM, jsComp.Serverv2SM, jsComp.CpipesSM and jsComp.ReportsSM
+	// Define the Status Update lambda, used in jsComp.CpipesSM, jsComp.CpipesNativeSM and jsComp.ReportsSM
 	// Status Update Lambda Definition
 	// --------------------------------------------------------------------------------------------------------------
 	// Define the log group
@@ -154,7 +154,7 @@ func (jsComp *JetStoreStackComponents) BuildLambdas(scope constructs.Construct, 
 	}))
 
 	// -----------------------------------------------
-	// Define the Run Reports lambda, used in jsComp.CpipesSM, jsComp.Serverv2SM and eventually to others
+	// Define the Run Reports lambda, used in jsComp.CpipesSM and jsComp.CpipesNativeSM (buildCpipesSMInternal)
 	// Run Reports Lambda Definition. JETS_SKIP_REPORTS_SM leaves it out only when
 	// JETS_CPIPES_RUN_REPORTS_LAMBDA_ENTRY gives cpipesSM CpipesRunReportsLambda instead
 	if !jsComp.SkipReportsSM || len(os.Getenv("JETS_CPIPES_RUN_REPORTS_LAMBDA_ENTRY")) == 0 {
@@ -310,12 +310,18 @@ func (jsComp *JetStoreStackComponents) BuildLambdas(scope constructs.Construct, 
 			},
 			// PURGE_DRY_RUN unset, or anything but "false", is a dry run: the purge
 			// reports what it would delete and deletes nothing (delegate.IsDryRun).
+			// AGENT_AUDIT_RETENTION_DAYS unset, the agent audit trail is never purged
+			// (delegate.AuditRetentionDays). DOMAIN_TABLES_RETENTION_DAYS unset, a
+			// session's table data goes with the session, on RETENTION_DAYS
+			// (delegate.DomainTablesRetentionDays).
 			Environment: &map[string]*string{
 				"JETS_DSN_SECRET":              jsComp.RdsSecret.SecretName(),
 				"JETS_REGION":                  jsii.String(os.Getenv("AWS_REGION")),
 				"JETS_PIVOT_YEAR_TIME_PARSING": jsii.String(os.Getenv("JETS_PIVOT_YEAR_TIME_PARSING")),
 				"RETENTION_DAYS":               jsii.String(os.Getenv("RETENTION_DAYS")),
 				"PURGE_DRY_RUN":                jsii.String(os.Getenv("PURGE_DRY_RUN")),
+				"AGENT_AUDIT_RETENTION_DAYS":   jsii.String(os.Getenv("AGENT_AUDIT_RETENTION_DAYS")),
+				"DOMAIN_TABLES_RETENTION_DAYS": jsii.String(os.Getenv("DOMAIN_TABLES_RETENTION_DAYS")),
 				"JETS_s3_INPUT_PREFIX":         jsii.String(os.Getenv("JETS_s3_INPUT_PREFIX")),
 				"JETS_s3_OUTPUT_PREFIX":        jsii.String(os.Getenv("JETS_s3_OUTPUT_PREFIX")),
 				"JETS_s3_STAGE_PREFIX":         jsii.String(GetS3StagePrefix()),

@@ -5,9 +5,9 @@
 // code**: `patient_profile_briefing.json` is a [template.Spec] in the notation
 // of the template engine, and everything that
 // makes it a *briefing* rather than a language lives in that file.
-// `jets/agentic/template` is the engine and names none of it, which is
-// criterion 81; this package names all of it and contains no logic, which is
-// the other half of the same line.
+// `jets/agentic/template` is the engine and names none of it; this package
+// names all of it and contains no logic. That line between the two is the
+// design, and each side holds half of it.
 //
 // # Why the document is a file in a package rather than a fixture
 //
@@ -32,7 +32,8 @@
 // **And [TestTheShippedPipelineCarriesThisDocument] compares this file with the
 // workspace's**, when it is pointed at one. It is skipped by default, on
 // `JETS_PC_CORPUS_DIR`'s established pattern
-// (`error_channel_default_corpus_test.go:37`), because the workspaces are
+// (`TestCorpusAuthoredErrorChannelsAreUntouched`,
+// `error_channel_default_corpus_test.go`), because the workspaces are
 // submodules and a test that fails when a submodule is absent is a test people
 // delete. **A skipped guard is weaker than a running one and it is stronger
 // than a sentence**, and the sentence is what this section would otherwise be:
@@ -43,8 +44,8 @@
 //
 // It is **not** where the `render` operator's caller behaviour is decided.
 // [Render] is the reference caller of the template design - the four lines that stay outside
-// the engine - and it exists so that criterion 82 has something to compare with
-// `prose.Render`. Whether the operator fails the row into its error channel or
+// the engine - and it exists so that the equivalence test has something to
+// compare with `prose.Render`. Whether the operator fails the row into its error channel or
 // writes the column and reports separately is the render operator's decision.
 package briefingtmpl
 
@@ -83,7 +84,7 @@ var (
 //
 // **A compiled template is immutable and safe for concurrent use**, which is
 // what lets one of them serve every worker node of a pipeline
-// (`Template`, `jets/agentic/template/compile.go:11`). The error can only be a
+// (`Template`, `jets/agentic/template/compile.go`). The error can only be a
 // defect in the file beside this one: it is a constant of the build, so a
 // caller that ignores it is wrong on every record rather than on some.
 func Compiled() (*template.Template, error) {
@@ -144,7 +145,7 @@ func Render(entity map[string]any) (string, error) {
 // It looks at the root only, for `prefixedKey`'s own reason: `extractAsEntity`
 // passes `remove_model_prefixes` down its own recursion, so a prefixed root
 // means the whole map is prefixed and one look is the whole check
-// (`prefixedKey`, `jets/agentic/briefing/prose/entity.go:136`). **This is a
+// (`prefixedKey`, `jets/agentic/briefing/prose/entity.go`). **This is a
 // fourth copy of four lines and it is not the harmful kind of duplication**: the
 // three-way copy already recorded is of `scalar`, `asInt` and `dateLayouts`, which
 // decide what a *value* means and diverge silently. This one is a `strings.Contains`

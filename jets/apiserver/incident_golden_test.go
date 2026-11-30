@@ -12,6 +12,7 @@ import (
 	"github.com/artisoft-io/jetstore/jets/agentic/audit"
 	"github.com/artisoft-io/jetstore/jets/agentic/shadow"
 	"github.com/artisoft-io/jetstore/jets/compute_pipes"
+	"github.com/artisoft-io/jetstore/jets/dbtest"
 	"github.com/artisoft-io/jetstore/jets/schema"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -19,7 +20,7 @@ import (
 // The incident the supervision screens render, produced by triage rather than
 // typed.
 //
-// **Criterion 50 asks for the screens to show a supervisor an incident and its
+// **The screens must show a supervisor an incident and its
 // ranked hypotheses "over an incident triage wrote", and until this file the
 // screen tests rendered a hand-written row.** A hand-written fixture is a fixture
 // its author agreed with by construction, which is the same failure at the wire: the
@@ -32,11 +33,11 @@ import (
 // tested against, which is the only version of this that keeps working after the
 // day it was written. Regenerate with UPDATE_GOLDEN=1 and read the diff.
 //
-// The bound, stated because the criterion's own text invites the confusion: this
+// The bound, stated because the requirement's own text invites the confusion: this
 // establishes that the *payload* the screen is tested against is one triage
 // produced. **No browser has rendered it and no live apiserver has served it**,
-// which is the same distance criterion 31 spent two phases crossing and which
-// nothing here shortens.
+// and that is a distance between a test and an operator which nothing here
+// shortens.
 const goldenIncidentPath = "../../jetsclient_ide/src/incidents/__fixtures__/triage_written_incident.json"
 
 var goldenNow = time.Date(2026, 9, 4, 12, 0, 0, 0, time.UTC)
@@ -103,7 +104,7 @@ func TestTheScreensFixtureIsAnIncidentTriageWrote(t *testing.T) {
 			"they mean to.\n--- got ---\n%s", got)
 	}
 
-	// The two things criterion 50's first clause is about, asserted on the
+	// The two things the screen requirement is about, asserted on the
 	// generated payload rather than on a fixture: the locus is there and the
 	// cause is not claimed. The screen test asserts how they are rendered.
 	var decoded map[string]any
@@ -131,19 +132,7 @@ func goldenDB(t *testing.T, name string) *pgxpool.Pool {
 	if err != nil {
 		t.Fatalf("parsing JETS_TEST_DSN: %v", err)
 	}
-	admin, err := pgxpool.New(ctx, os.Getenv("JETS_TEST_DSN"))
-	if err != nil {
-		t.Fatalf("connecting to the maintenance database: %v", err)
-	}
-	if _, err := admin.Exec(ctx, "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)"); err != nil {
-		admin.Close()
-		t.Fatalf("dropping %s: %v", name, err)
-	}
-	if _, err := admin.Exec(ctx, "CREATE DATABASE "+name); err != nil {
-		admin.Close()
-		t.Fatalf("creating %s: %v", name, err)
-	}
-	admin.Close()
+	name = dbtest.CreateDatabase(t, name)
 	u.Path = "/" + name
 	pool, err := pgxpool.New(ctx, u.String())
 	if err != nil {
