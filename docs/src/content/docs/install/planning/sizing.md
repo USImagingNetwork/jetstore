@@ -27,7 +27,11 @@ capacity units (ACU), and Aurora scales within it.
 |---|---|---|
 | `JETS_DB_MIN_CAPACITY` | `0.5` | The lowest capacity, paid for even when idle. Must parse as a number, or the synth refuses to run |
 | `JETS_DB_MAX_CAPACITY` | `6` | The highest capacity Aurora scales to. Must parse as a number |
-| `JETS_DB_VERSION` | `15.10` | The engine version. `14.5`, `15.10`, `15.15` and `15.17` are recognised; any other value gives the default |
+| `JETS_DB_VERSION` | `15.10` | The lowest engine version the stack declares, `major.minor`; a deployed cluster Aurora has upgraded past it keeps its own. Anything else stops the synth |
+| `JETS_DB_MAINTENANCE_WINDOW` | the one RDS assigned | The weekly window, in UTC, in which Aurora upgrades the cluster, such as `sun:07:00-sun:07:30` |
+
+How the version and the window are managed, and how to move the cluster to a new Aurora serverless
+platform version, is in [Upgrade the database](/docs/install/how-to/upgrade-the-database/).
 
 The minimum and maximum also set two of the database alarms (`jetstore_alarms.go`):
 *ServerlessDatabaseCapacity* fires at 80% of `JETS_DB_MAX_CAPACITY`, and *FreeableMemory* when free
@@ -95,9 +99,12 @@ reading before the timeout, so the step fails with a message naming the setting 
 | `cpipesSM`, `cpipesNativeSM` | 60 min | `JETS_CPIPES_SM_TIMEOUT_MIN` (`stack/build_cpipes_sm.go`) |
 | `reportsSM` | 1 hour | fixed (`stack/build_run_reports_sm.go`) |
 
+An execution that runs past its timeout is recorded `failed` by the status update, through the
+stack's execution end rule ([Stack components](/docs/install/reference/stack-components/#operations)).
 The same variable is passed to the apiserver and the Lambdas. When they look for pending pipelines to
-start, they mark as `timed_out` any pipeline still `submitted` ten minutes after that timeout
-(`StartPendingTasks`, `jets/datatable/pipeline_execution.go`).
+start, they mark as `timed_out` any pipeline still `submitted` ten minutes after its state machine's
+timeout, `JETS_CPIPES_SM_TIMEOUT_MIN` for a pipeline and the hour for reports (`StartPendingTasks`,
+`jets/datatable/pipeline_execution.go`): the backstop, for a run the rule could not record.
 
 ## The compute-pipes cluster
 
@@ -150,7 +157,27 @@ ones below.
   its reader cannot read.
 - **Partitions.** The number of partitions for the reducing steps is the number of sharding nodes,
   capped at `max_nbr_partitions`. From `multi_step_sharding_thresholds` nodes up, it is the square root
-  of the node count plus one, so a large input is reduced in two levels.
+  of the node count plus one, so a large input is reduced in two levels. A step that hashes on a key
+  with no `nbr_jets_partitions` takes this count, and its `max_nbr_jets_partitions` can only lower it.
+- **Sizing from the stage inputs.** The tier and the partitions above follow the main input only, so
+  a pipeline whose volume is in what its later steps read from the stage area, a lookback of staged
+  history (`lookback_periods`) or a staged file merged in, is sized by a main input that may be a
+  few hundred rows: one shard, one partition, and one node sorting the whole history. Since release
+  4.1.31, `"size_with_stage_inputs": true` in `cluster_config` counts those inputs as well
+  (`stageInputsSizeOf`, `jets/compute_pipes/stage_inputs_size.go`). The start lists every `stage`
+  channel read through `file_key` in any step, the input channel of the step's first pipe or one of
+  its merge channels, except the sharding step's own, once each, and adds their size: the tier is
+  chosen by the main input's size plus theirs, and the partitions are the main input's shards plus
+  the shards their size makes at that tier's shard size, before `multi_step_sharding_thresholds` and
+  `max_nbr_partitions` apply as above. The main input is still cut as before, and
+  `total_file_size_bytes` and `total_file_size_gb`, which a `when` reads, stay the main input's size.
+  A channel read through `read_step_id` (this run's own output) is not counted; the inputs of a step
+  whose `when` will not select it are, since which steps run is not known at the start; a channel
+  that lists nothing or whose listing fails counts for nothing, and the start logs each channel's
+  size. The listing is the one the step makes when it runs, one S3 listing per lookback period.
+  Unset, nothing is listed and every count is the main input's, as before: this is the setting to
+  use in place of a fixed `nbr_jets_partitions`, which gives a small client as many near-empty
+  shards.
 - **Concurrency.** The number of nodes running at once is the tier's `max_concurrency`, else
   `default_max_concurrency`, else the deployment's `TASK_MAX_CONCURRENCY`, else **1**
   (`GetMaxConcurrency`, `jets/compute_pipes/actions_start_common.go`). It is passed to the state
@@ -168,7 +195,7 @@ ones below.
   is `failed` (see [System tables](/docs/developer/workspace/system-tables/)). It is not checked once a
   node has finished reading, while it writes its output, runs rules or merges files, so it needs a
   margin below the Lambda's fifteen minutes for what the node does after it stops reading: 13 leaves
-  two minutes, and 15 or more never fires before the timeout. Saving a pipeline definition whose
+  two minutes, and 15 or more never fires before the timeout. Saving a pipeline configuration whose
   `kill_switch_min` is 15 or more shows a warning in the Workspace IDE, and each step that runs on a
   Lambda logs the same warning at its start. The save cannot tell where a step will run, which its
   start decides (`use_ecs_tasks_when`), so it warns of every such definition, and the warning says it

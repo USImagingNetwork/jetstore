@@ -107,6 +107,16 @@ func (cpCtx *ComputePipesContext) loadMainInput(computePipesInputCh chan []any,
 	var count, totalRowCount, badRowCount, totalBadRowCount int64
 	inputFormat := inputChannelConfig.Format
 	gotMaxRecordCount := false
+	// The fixed-width lines of a record type with no columns, by record type,
+	// over every file of the node; they are among the bad rows too.
+	unknownRecordTypes := make(map[string]int64)
+	unknownRecordTypeCount := func() int64 {
+		var n int64
+		for _, c := range unknownRecordTypes {
+			n += c
+		}
+		return n
+	}
 
 	for localInFile := range cpCtx.FileNamesCh[0] {
 		count, badRowCount = 0, 0 // this file's, not the previous file's when this one fails to open
@@ -178,14 +188,30 @@ func (cpCtx *ComputePipesContext) loadMainInput(computePipesInputCh chan []any,
 							&localInFile, fileHd, castToRdfTxtTypeFncs, reorderColumnsOnRead, computePipesInputCh, badRowChannel)
 
 					case "parquet", "parquet_select":
+						if inputSchemaCh != nil {
+							// The node's first file of a sharding step: the main input's
+							// columns are resolved from its schema, which is then handed
+							// to StartComputePipes, and the casts built from them, before
+							// any row is read (parquet_main_input.go).
+							if err = cpCtx.resolveParquetMainInput(&localInFile, fileHd, inputSchemaCh); err != nil {
+								return
+							}
+							inputSchemaCh = nil
+							if len(mainInputDomainClass) > 0 {
+								castToRdfTxtTypeFncs, err = BuildCastToRdfTxtFunctions(mainInputDomainClass, mainInput.InputColumns)
+								if err != nil {
+									return
+								}
+							}
+						}
 						count, err = cpCtx.ReadParquetFileV2(
-							&localInFile, fileHd, readBatchSize, castToRdfTxtTypeFncs, inputSchemaCh, reorderColumnsOnRead, computePipesInputCh)
-						inputSchemaCh = nil
+							&localInFile, fileHd, readBatchSize, castToRdfTxtTypeFncs, reorderColumnsOnRead, computePipesInputCh)
 						badRowCount = 0
 
 					case "fixed_width":
-						count, badRowCount, err = cpCtx.ReadFixedWidthFile(
-							&localInFile, fileHd, fwEncodingInfo, castToRdfTxtTypeFncs, reorderColumnsOnRead, computePipesInputCh, badRowChannel)
+						count, badRowCount, err = cpCtx.readFixedWidthFile(
+							&localInFile, fileHd, fwEncodingInfo, castToRdfTxtTypeFncs, reorderColumnsOnRead, computePipesInputCh, badRowChannel,
+							unknownRecordTypes)
 
 					default:
 						err = fmt.Errorf("%s node %d, error: unsupported file format: %s", cpCtx.SessionId, cpCtx.NodeId, inputFormat)
@@ -200,13 +226,15 @@ func (cpCtx *ComputePipesContext) loadMainInput(computePipesInputCh chan []any,
 		totalBadRowCount += badRowCount
 		if err != nil {
 			log.Println(cpCtx.SessionId, "node", cpCtx.NodeId, "LoadFile returned error", err)
-			cpCtx.ChResults.LoadFromS3FilesResultCh <- LoadFromS3FilesResult{LoadRowCount: totalRowCount, BadRowCount: totalBadRowCount, Err: err}
+			cpCtx.ChResults.LoadFromS3FilesResultCh <- LoadFromS3FilesResult{LoadRowCount: totalRowCount, BadRowCount: totalBadRowCount,
+				UnknownRecordTypeCount: unknownRecordTypeCount(), Err: err}
 			return
 		}
 		if samplingMaxCount > 0 && totalRowCount >= samplingMaxCount {
 			gotMaxRecordCount = true
 		}
 	}
-	cpCtx.ChResults.LoadFromS3FilesResultCh <- LoadFromS3FilesResult{LoadRowCount: totalRowCount, BadRowCount: totalBadRowCount}
+	cpCtx.ChResults.LoadFromS3FilesResultCh <- LoadFromS3FilesResult{LoadRowCount: totalRowCount, BadRowCount: totalBadRowCount,
+		UnknownRecordTypeCount: unknownRecordTypeCount()}
 	return
 }

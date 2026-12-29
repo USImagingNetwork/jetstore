@@ -37,8 +37,7 @@ func WorkspacePrefix() string {
 // can be a subset of the columns in the main_input schema provider based on
 // source_config table.
 // InputColumns can be empty if needs to be read from the input file.
-// InputColumnsOriginal is the original input columns before uniquefying them.
-// It is empty if InputColumns is empty or already unique.
+// InputColumnsOriginal: the input columns before uniquefying, empty if InputColumns is empty or unique.
 // MainInputDomainKeysSpec contains the domain keys spec based on source_config
 // table, which can be overriden by value from the main schema provider.
 // MainInputDomainClass applies when input_registry.input_type = 'domain_table'
@@ -58,6 +57,8 @@ type CpipesStartup struct {
 	SourcePeriodKey               int                        `json:"source_period_key,omitempty"`
 	OperatorEmail                 string                     `json:"operator_email,omitempty"`
 	IsMergeFileOnly               bool                       `json:"is_merge_file_only,omitempty"`
+	inputColumnsSelection         *inputColumnsSelection     // input_columns on csv or xlsx (input_columns.go)
+	firstFile                     *mainInputFirstFile        // the first file's header (takeFileHeader)
 }
 
 func (args *StartComputePipesArgs) reducingInitializeCpipes(ctx context.Context, dbpool *pgxpool.Pool) (*CpipesStartup, error) {
@@ -71,7 +72,6 @@ func (args *StartComputePipesArgs) reducingInitializeCpipes(ctx context.Context,
 	if err != nil {
 		return nil, fmt.Errorf("error while getting cpipes startup info: %v", err)
 	}
-
 	// Unmarshal the cpipesStartupJson
 	err = json.Unmarshal([]byte(cpipesStartupJson), &cpipesStartup)
 	if err != nil {
@@ -202,6 +202,15 @@ func (args *StartComputePipesArgs) shardingInitializeCpipes(ctx context.Context,
 		if err != nil {
 			return cpipesStartup, fmt.Errorf("while unmarshaling schema_provider_json: %s", err)
 		}
+	}
+
+	// The global configuration of the workspace, the client and the client
+	// organization (global_config.go). It sets only what the run's own
+	// configuration leaves unset: the pipeline configuration and the schema
+	// event, merged above, keep their values, and process_config.env_json and
+	// source_config.schema_provider_json, merged further down, replace its.
+	if err = applyGlobalConfig(ctx, dbpool, wsPrefix, client, org, mainInputSchemaProvider); err != nil {
+		return cpipesStartup, err
 	}
 
 	// Set the period ID env vars for lookback_periods
@@ -449,6 +458,7 @@ func (args *StartComputePipesArgs) shardingInitializeCpipes(ctx context.Context,
 		// Main input file is a domain entity, ie, an entity mapped into a jetstore data model
 		cpipesStartup.MainInputDomainClass = tableName
 		cpipesStartup.MainInputDomainKeysSpec = cpipesStartup.DomainKeysSpecByClass[tableName]
+		setDomainTableInputEnv(mainInputSchemaProvider, args.FileKey, cpipesStartup.InputSessionId)
 	}
 
 wrapUp:
@@ -495,32 +505,32 @@ wrapUp:
 		return cpipesStartup, err
 	}
 
-	// InputColumns - the main input file domain columns, order of priority:
-	//	- Take the columns from source_config table if specified. (this has higher priority in case it's a subset of
-	//    of the columns from schema provider)
-	//	- Take the columns from schema provider if specified.
-	//  - Otherwise, leave it empty. They will be taken from the first input file.
-	// NOTE: case of fixed_width: take the columns from the icPosCsv (fixed width spec)
+	// InputColumns - the main input file domain columns, order of priority
+	// (resolveMainInputColumns, input_columns.go, which logs the source used):
+	//	- fixed_width: the column positions (icPosCsv, or the schema provider's
+	//	  columns), the whole layout; input_channel.input_columns is refused.
+	//	- the main input channel's input_columns: the columns the pipeline
+	//	  retains, by name, so that a column added to a client's files needs one
+	//	  pipeline configuration change rather than every client's source_config.
+	//	  parquet, parquet_select, csv and xlsx (csv, xlsx: from the columns below).
+	//	- source_config.input_columns_json: by name for parquet (a subset of the
+	//	  file's columns), by position for csv, headerless_csv and xlsx (the
+	//	  file's first columns, whatever its header says).
+	//	- the schema provider's columns.
+	//	- otherwise, left empty: the sharding start reads them from the first
+	//	  file's header (csv, xlsx), or the parquet read from its schema.
+	// Each input_columns element accepts env vars, substituted with the run's env
+	// (cpipesStartup.EnvSettings, prepared above) and checked after: no empty
+	// name, none twice. Where the document puts input_columns, and its names as
+	// written, are checked with the document (validateInputColumns). A name the
+	// file lacks fails the parquet read as one of input_columns_json does.
 	//*TODO Read a subset of the fixed_width columns
-	// Need to initialize the schema provider to get the column info
-	sp := NewDefaultSchemaProvider()
-	err = sp.Initialize(dbpool, mainInputSchemaProvider, nil, cpipesStartup.CpConfig.ClusterConfig.IsDebugMode)
+	err = cpipesStartup.resolveMainInputColumns(dbpool, mainInputSchemaProvider, icJson.String)
 	if err != nil {
-		return cpipesStartup, fmt.Errorf("while initializing schema provider to get fixed_width headers: %s", err)
+		return cpipesStartup, err
 	}
-	switch {
-	case mainInputSchemaProvider.Format == "fixed_width":
-		cpipesStartup.InputColumns, _ = sp.FixedWidthFileHeaders()
-	case len(icJson.String) > 0:
-		// Get the input columns info
-		err = json.Unmarshal([]byte(icJson.String), &cpipesStartup.InputColumns)
-		if err != nil {
-			return cpipesStartup, fmt.Errorf("while unmarshaling input_columns_json: %s", err)
-		}
-	case len(mainInputSchemaProvider.Columns) > 0:
-		// Get the input columns from the schema provider
-		cpipesStartup.InputColumns = sp.ColumnNames()
-	}
+	// The columns are made unique, and the partfile_key_component and input_row
+	// columns appended, by the sharding start (actions_start_sharding_cp.go).
 
 	// Last, once the main input schema provider is resolved, so that a refusal reaches
 	// the starter's failure notification like any other start error.
@@ -856,6 +866,10 @@ func MergeTransformationSpec(host, override *TransformationSpec) error {
 // Function to prune the output tables and return only the tables used in pipeConfig
 // Returns an error if pipeConfig makes reference to a non-existent table
 //
+// A table is used when a channel of type sql names it by its output_table_key: an
+// apply's output_channel, or one of the further channels an operator writes
+// (outputChannelConfigs), the jetrules output_channels among them.
+//
 // An error channel names a table too. A synthesised default error channel is bound
 // to the default process_errors table by its spec name (isDefaultErrorChannel), and
 // without reading that here the table would be pruned away before the node ever saw
@@ -892,15 +906,39 @@ func SelectActiveOutputTable(tableConfig []*TableSpec, pipeConfig []PipeSpec) ([
 		activeTables = append(activeTables, spec)
 		return nil
 	}
-	// Two passes rather than one, so the tables an output_channel names keep the
-	// positions and the order they had before error channels were read here at all.
-	// The order is the order the writers are started in and the order their results
-	// reach Copy2DbResultCh; nothing observed depends on it, and a default that
-	// reshuffles an author's writers would be a change nobody asked for.
+	// Three passes rather than one, so the tables an output_channel names keep the
+	// positions and the order they had before the other channels were read here at
+	// all. The order is the order the writers are started in and the order their
+	// results reach Copy2DbResultCh; nothing observed depends on it, and a change
+	// that reshuffles an author's writers would be a change nobody asked for.
 	for i := range pipeConfig {
 		for j := range pipeConfig[i].Apply {
 			if err := addTable(pipeConfig[i].Apply[j].OutputChannel.OutputTableKey, "output_channel"); err != nil {
 				return nil, err
+			}
+		}
+	}
+	// The channels an operator writes beyond its output_channel name tables too: a
+	// jetrules step's jetrules_config.output_channels, which replace its
+	// output_channel, and the further outputs of anonymize, clustering and a site
+	// operator (outputChannelConfigs). Until December 2026 only the output_channel
+	// was read, so a sql entry among those naming a table no output_channel named
+	// had its table pruned here: the channel was registered on the node and
+	// written, and nothing drained it. Only a channel of type sql is read: it is the
+	// one validateOutputChConfig binds to its output_table_key, and a key left on a
+	// channel of another type names nothing the node registers. A site operator's
+	// declared sql channel is bound the same way since December 2026, at the start
+	// (validateSiteOperator); before that, named other than its key, its table's
+	// writer found no channel and the step failed (outputTableChannel).
+	for i := range pipeConfig {
+		for j := range pipeConfig[i].Apply {
+			for _, outCh := range outputChannelConfigs(&pipeConfig[i].Apply[j]) {
+				if outCh.Type != "sql" {
+					continue
+				}
+				if err := addTable(outCh.OutputTableKey, "the output channel "+outCh.Name); err != nil {
+					return nil, err
+				}
 			}
 		}
 	}
@@ -955,7 +993,7 @@ func (args *CpipesStartup) ValidatePipeSpecConfig(cpConfig *ComputePipesConfig, 
 	if err := validateLatestSessionOnly(cpConfig); err != nil {
 		return err
 	}
-	if err := firstError(validateNoGoEngine(cpConfig), validateOutputTableColumnTypes(cpConfig), validateDistinctOn(cpConfig), validateMergeChannelPlacement(cpConfig), validateSplitterInputs(cpConfig), validateCompressions(cpConfig), validateSourcePosition(cpConfig), resolveMergeChannels(cpConfig, pipeConfig)); err != nil {
+	if err := firstError(validateNoGoEngine(cpConfig), validateOutputTableColumnTypes(cpConfig), validateDistinctOn(cpConfig), validateMergeChannelPlacement(cpConfig), validateMergeChannelFormats(cpConfig), validateInputColumns(cpConfig), validateSplitterInputs(cpConfig), validateCompressions(cpConfig), validateSourcePosition(cpConfig), validateSqliteLookups(cpConfig), validateFilterWhenLiterals(cpConfig), validateCaseColumnKinds(cpConfig), resolveMergeChannels(cpConfig, pipeConfig)); err != nil {
 		return err
 	}
 	for i := range pipeConfig {
@@ -1045,7 +1083,7 @@ func (args *CpipesStartup) ValidatePipeSpecConfig(cpConfig *ComputePipesConfig, 
 			// 	transformationConfig.OutputChannel.SchemaProvider)
 			sp := cpConfig.GetSchemaProviderSpec(outputChConfig.SchemaProvider)
 
-			if err := firstError(validateSiteOperatorSpec(transformationConfig), validateClaimSetSummaryOperator(cpConfig, pipeSpec, transformationConfig, &outputChConfig)); err != nil {
+			if err := firstError(args.validateSiteOperator(cpConfig, transformationConfig), validateClaimSetSummaryOperator(cpConfig, pipeSpec, transformationConfig, &outputChConfig)); err != nil {
 				return err
 			}
 
@@ -1116,8 +1154,8 @@ func (args *CpipesStartup) ValidatePipeSpecConfig(cpConfig *ComputePipesConfig, 
 				}
 				for k := range jrConfig.OutputChannels {
 					outCh := &jrConfig.OutputChannels[k]
-					if len(outCh.Name) == 0 {
-						return fmt.Errorf("configuration error: jetrules operator output channel %d has no name", k)
+					if err := validateJetrulesOutputChannelName(k, outCh); err != nil {
+						return err
 					}
 					err := args.validateOutputChConfig(outCh, cpConfig.GetSchemaProviderSpec(outCh.SchemaProvider))
 					if err != nil {

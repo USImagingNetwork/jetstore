@@ -143,6 +143,7 @@ var CpipesContract = map[string]map[string]ContractField{
 		"multi_step_sharding_thresholds": {},
 		"s3_worker_pool_size":            {},
 		"shard_offset":                   {},
+		"size_with_stage_inputs":         {},
 	},
 	"ClusteringSpec/*": {
 		"cluster_data_subclassification": {},
@@ -529,6 +530,7 @@ var CpipesContract = map[string]map[string]ContractField{
 		"fixed_width_columns_csv":    {},
 		"format":                     {},
 		"has_grouped_rows":           {},
+		"input_columns":              {},
 		"input_format_data_json":     {},
 		"is_part_files":              {},
 		"lookback_periods":           {},
@@ -603,6 +605,8 @@ var CpipesContract = map[string]map[string]ContractField{
 	"InputSourceSpec/*": {
 		"domain_class":           {},
 		"domain_keys_spec":       {},
+		"file_header":            {},
+		"file_header_key":        {},
 		"input_columns":          {},
 		"original_input_columns": {},
 	},
@@ -662,6 +666,15 @@ var CpipesContract = map[string]map[string]ContractField{
 		"lookup_key":    {},
 		"lookup_values": {},
 		"query":         {Required: true},
+		"type":          {Required: true},
+	},
+	"LookupSpec/sqlite_lookup": {
+		"columns":       {},
+		"comment":       {},
+		"key":           {Required: true},
+		"lookup_key":    {},
+		"lookup_values": {},
+		"table":         {Required: true},
 		"type":          {Required: true},
 	},
 	"LookupTokenNode/*": {

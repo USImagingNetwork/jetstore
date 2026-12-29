@@ -2,41 +2,108 @@ package compute_pipes
 
 import (
 	"fmt"
+	"log"
 	"strconv"
 	"time"
 )
 
-// TransformationColumnSpec Type count
-type countColumnEval struct {
-	inputPos  int
-	outputPos int
-	where     evalExpression
+// maxAggregateRejectsLogged is how many ignored values an aggregate column logs
+// before it stops reporting them.
+const maxAggregateRejectsLogged = 10
+
+// aggregateRejects reports the values an aggregate column ignores.
+//
+// An aggregate (sum, min, max, avrg) ignores a value it cannot convert to its
+// rdf type, or cannot add to or compare with the value it holds, rather than
+// failing the pipeline: invalid input is nullified, as a map column does with
+// a value that fails its cast. This happens with bad data, and also when the
+// branches of a case write one output column as different types, so that a
+// value of one type meets a value of another held from an earlier record.
+// The value held is left as it was, so a run in which every value is
+// accepted gives the same result as before.
+type aggregateRejects struct {
+	op     string
+	column string
+	count  int
 }
 
+func (r *aggregateRejects) reject(value any, err error) {
+	r.count++
+	switch {
+	case r.count <= maxAggregateRejectsLogged:
+		log.Printf("%s aggregate on column '%s': value ignored: %v (%T): %v", r.op, r.column, value, value, err)
+	case r.count == maxAggregateRejectsLogged+1:
+		log.Printf("%s aggregate on column '%s': more than %d values ignored, stop reporting them",
+			r.op, r.column, maxAggregateRejectsLogged)
+	}
+}
+
+// skipRow reports a row an aggregate column skips because its where cannot
+// be evaluated for that row, as when the where compares a text value that does
+// not read as a number. Such a row does not match the where, as a value that
+// fails its cast is nullified: invalid input never fails the pipeline.
+func (r *aggregateRejects) skipRow(err error) {
+	r.count++
+	switch {
+	case r.count <= maxAggregateRejectsLogged:
+		log.Printf("%s aggregate on column '%s': row skipped, its where cannot be evaluated: %v", r.op, r.column, err)
+	case r.count == maxAggregateRejectsLogged+1:
+		log.Printf("%s aggregate on column '%s': more than %d rows skipped for their where, stop reporting them",
+			r.op, r.column, maxAggregateRejectsLogged)
+	}
+}
+
+// whereMatches evaluates an aggregate column's where for one row. A row
+// matches when there is no where, or when the where evaluates to true. A row
+// for which the where cannot be evaluated does not match, and is reported.
+func whereMatches(where evalExpression, input []any, skipped *aggregateRejects) bool {
+	if where == nil {
+		return true
+	}
+	w, err := where.Eval(input)
+	if err != nil {
+		skipped.skipRow(err)
+		return false
+	}
+	return w != nil && w.(int) == 1
+}
+
+// TransformationColumnSpec Type count
+type countColumnEval struct {
+	inputPos     int
+	outputPos    int
+	where        evalExpression
+	whereSkipped aggregateRejects
+}
+
+// Update: a count is 0 from the first row it reads, counted or not, so a group
+// whose rows the where rejects, or whose column is null, counts 0, as SQL's count
+// does and as distinct_count does. It was null until 2026-12-20. An aggregate
+// that reads no row at all still writes a null count: a filter on a count IS
+// NOT NULL is how a step drops the row an aggregate writes for a node that read
+// nothing (configuration-traps.md, trap 5).
 func (ctx *countColumnEval) Update(currentValue *[]any, input *[]any) error {
 	if currentValue == nil || input == nil {
 		return fmt.Errorf("error countColumnEval.update cannot have nil currentValue or input")
 	}
+	ctx.rowRead(currentValue)
 	// if count(column_name), make sure the column is not nil
 	if ctx.inputPos >= 0 && (*input)[ctx.inputPos] == nil {
 		return nil
 	}
-	if ctx.where != nil {
-		w, err := ctx.where.Eval(*input)
-		if err != nil {
-			return fmt.Errorf("while evaluating where on count aggregate: %v", err)
-		}
-		if w == nil || w.(int) != 1 {
-			return nil
-		}
+	if !whereMatches(ctx.where, *input, &ctx.whereSkipped) {
+		return nil
 	}
-	var count int64
-	c := (*currentValue)[ctx.outputPos]
-	if c != nil {
-		count = c.(int64)
-	}
-	(*currentValue)[ctx.outputPos] = count + 1
+	(*currentValue)[ctx.outputPos] = (*currentValue)[ctx.outputPos].(int64) + 1
 	return nil
+}
+
+// rowRead: a row was read, so the count is 0 if it was not yet a number. A case
+// calls it for a count in a branch the row did not take (rowReader).
+func (ctx *countColumnEval) rowRead(currentValue *[]any) {
+	if (*currentValue)[ctx.outputPos] == nil {
+		(*currentValue)[ctx.outputPos] = int64(0)
+	}
 }
 func (ctx *countColumnEval) Done(currentValue *[]any) error {
 	return nil
@@ -69,17 +136,19 @@ func (ctx *BuilderContext) BuildCountTCEvaluator(source *InputChannel, outCh *Ou
 		return nil, fmt.Errorf("error column %s not found in output source %s", spec.Name, outCh.Name)
 	}
 	return &countColumnEval{
-		inputPos:  inputPos,
-		outputPos: outputPos,
-		where:     where,
+		inputPos:     inputPos,
+		outputPos:    outputPos,
+		where:        where,
+		whereSkipped: aggregateRejects{op: "count", column: spec.Name},
 	}, nil
 }
 
 // TransformationColumnSpec Type distinct_count
 type distinctCountColumnEval struct {
-	inputPos  int
-	outputPos int
-	where     evalExpression
+	inputPos     int
+	outputPos    int
+	where        evalExpression
+	whereSkipped aggregateRejects
 }
 
 func (ctx *distinctCountColumnEval) Update(currentValue *[]any, input *[]any) error {
@@ -91,14 +160,8 @@ func (ctx *distinctCountColumnEval) Update(currentValue *[]any, input *[]any) er
 	if value == nil {
 		return nil
 	}
-	if ctx.where != nil {
-		w, err := ctx.where.Eval(*input)
-		if err != nil {
-			return fmt.Errorf("while evaluating where on distinct_count aggregate: %v", err)
-		}
-		if w == nil || w.(int) != 1 {
-			return nil
-		}
+	if !whereMatches(ctx.where, *input, &ctx.whereSkipped) {
+		return nil
 	}
 	var valuesTxt string
 	switch vv := value.(type) {
@@ -129,12 +192,13 @@ func (ctx *distinctCountColumnEval) Done(currentValue *[]any) error {
 	if currentValue == nil {
 		return nil
 	}
-	m := (*currentValue)[ctx.outputPos]
-	if m == nil {
+	// A count already written is left as it is: a distinct_count in each branch
+	// of a case may write the same column, and the case calls Done on both.
+	switch m := (*currentValue)[ctx.outputPos].(type) {
+	case nil:
 		(*currentValue)[ctx.outputPos] = int64(0)
-	} else {
-		distinctValues := m.(map[string]bool)
-		(*currentValue)[ctx.outputPos] = int64(len(distinctValues))
+	case map[string]bool:
+		(*currentValue)[ctx.outputPos] = int64(len(m))
 	}
 	return nil
 }
@@ -162,9 +226,10 @@ func (ctx *BuilderContext) BuildDistinctCountTCEvaluator(source *InputChannel, o
 		return nil, fmt.Errorf("error column %s not found in output source %s", spec.Name, outCh.Name)
 	}
 	return &distinctCountColumnEval{
-		inputPos:  inputPos,
-		outputPos: outputPos,
-		where:     where,
+		inputPos:     inputPos,
+		outputPos:    outputPos,
+		where:        where,
+		whereSkipped: aggregateRejects{op: "distinct_count", column: spec.Name},
 	}, nil
 }
 
@@ -231,7 +296,9 @@ type sumColumnEval struct {
 	inputPos     int
 	outputPos    int
 	where        evalExpression
+	whereSkipped aggregateRejects
 	cast2RdfType *CastToRdfFnc
+	rejects      aggregateRejects
 }
 
 func (ctx *sumColumnEval) Update(currentValue *[]any, input *[]any) error {
@@ -243,20 +310,16 @@ func (ctx *sumColumnEval) Update(currentValue *[]any, input *[]any) error {
 	if value == nil {
 		return nil
 	}
-	if ctx.where != nil {
-		w, err := ctx.where.Eval(*input)
-		if err != nil {
-			return fmt.Errorf("while evaluating where on sum aggregate: %v", err)
-		}
-		if w == nil || w.(int) != 1 {
-			return nil
-		}
+	if !whereMatches(ctx.where, *input, &ctx.whereSkipped) {
+		return nil
 	}
 	var err error
 	cv := (*currentValue)[ctx.outputPos]
-	cv, err = add(cv, (*input)[ctx.inputPos], ctx.cast2RdfType)
+	cv, err = add(cv, value, ctx.cast2RdfType)
 	if err != nil {
-		return err
+		// Ignore the value, keep the sum of the others
+		ctx.rejects.reject(value, err)
+		return nil
 	}
 	(*currentValue)[ctx.outputPos] = cv
 	return nil
@@ -295,7 +358,9 @@ func (ctx *BuilderContext) BuildSumTCEvaluator(source *InputChannel, outCh *Outp
 		inputPos:     inputPos,
 		outputPos:    outputPos,
 		where:        where,
+		whereSkipped: aggregateRejects{op: "sum", column: spec.Name},
 		cast2RdfType: cast2RdfType,
+		rejects:      aggregateRejects{op: "sum", column: spec.Name},
 	}, nil
 }
 
@@ -457,8 +522,10 @@ type minMaxColumnEval struct {
 	inputPos     int
 	outputPos    int
 	where        evalExpression
+	whereSkipped aggregateRejects
 	isMin        bool
 	cast2RdfType *CastToRdfFnc
+	rejects      aggregateRejects
 }
 
 func (ctx *minMaxColumnEval) Update(currentValue *[]any, input *[]any) error {
@@ -469,21 +536,16 @@ func (ctx *minMaxColumnEval) Update(currentValue *[]any, input *[]any) error {
 	if value == nil {
 		return nil
 	}
-	if ctx.where != nil {
-		w, err := ctx.where.Eval(*input)
-		if err != nil {
-			return fmt.Errorf("while evaluating where on min aggregate: %v", err)
-		}
-		if w == nil || w.(int) != 1 {
-			return nil
-		}
+	if !whereMatches(ctx.where, *input, &ctx.whereSkipped) {
+		return nil
 	}
-	var err error
-	(*currentValue)[ctx.outputPos], err = minMaxAgg((*currentValue)[ctx.outputPos], (*input)[ctx.inputPos],
-		ctx.cast2RdfType, ctx.isMin)
+	cv, err := minMaxAgg((*currentValue)[ctx.outputPos], value, ctx.cast2RdfType, ctx.isMin)
 	if err != nil {
-		return err
+		// Ignore the value, keep the value held
+		ctx.rejects.reject(value, err)
+		return nil
 	}
+	(*currentValue)[ctx.outputPos] = cv
 	return nil
 }
 func (ctx *minMaxColumnEval) Done(currentValue *[]any) error {
@@ -519,12 +581,18 @@ func (ctx *BuilderContext) BuildMinMaxTCEvaluator(source *InputChannel, outCh *O
 	if spec.AsRdfType != "" {
 		cast2RdfType = NewCastToRdfFnc("", spec.AsRdfType, new(false))
 	}
+	op := "max"
+	if isMin {
+		op = "min"
+	}
 	return &minMaxColumnEval{
 		inputPos:     inputPos,
 		outputPos:    outputPos,
 		where:        where,
+		whereSkipped: aggregateRejects{op: op, column: spec.Name},
 		isMin:        isMin,
 		cast2RdfType: cast2RdfType,
+		rejects:      aggregateRejects{op: op, column: spec.Name},
 	}, nil
 }
 
@@ -533,8 +601,10 @@ type avrgColumnEval struct {
 	inputPos     int
 	outputPos    int
 	where        evalExpression
+	whereSkipped aggregateRejects
 	nbrSamples   int64
 	cast2RdfType *CastToRdfFnc
+	rejects      aggregateRejects
 }
 
 func (ctx *avrgColumnEval) alphaFactor() float64 {
@@ -587,21 +657,18 @@ func (ctx *avrgColumnEval) Update(currentValue *[]any, input *[]any) error {
 	if value == nil {
 		return nil
 	}
-	if ctx.where != nil {
-		w, err := ctx.where.Eval(*input)
-		if err != nil {
-			return fmt.Errorf("while evaluating where on avrg aggregate: %v", err)
-		}
-		if w == nil || w.(int) != 1 {
-			return nil
-		}
+	if !whereMatches(ctx.where, *input, &ctx.whereSkipped) {
+		return nil
 	}
 	var err error
 	ctx.nbrSamples++
 	cv := (*currentValue)[ctx.outputPos]
 	cv, err = ctx.avrg(cv, value, ctx.cast2RdfType)
 	if err != nil {
-		return err
+		// Ignore the value, it is not a sample
+		ctx.nbrSamples--
+		ctx.rejects.reject(value, err)
+		return nil
 	}
 	(*currentValue)[ctx.outputPos] = cv
 	return nil
@@ -640,6 +707,8 @@ func (ctx *BuilderContext) BuildAvrgTCEvaluator(source *InputChannel, outCh *Out
 		inputPos:     inputPos,
 		outputPos:    outputPos,
 		where:        where,
+		whereSkipped: aggregateRejects{op: "avrg", column: spec.Name},
 		cast2RdfType: cast2RdfType,
+		rejects:      aggregateRejects{op: "avrg", column: spec.Name},
 	}, nil
 }

@@ -51,6 +51,7 @@ func (jsComp *JetStoreStackComponents) BuildRegisterKeyLambdas(scope constructs.
 			"JETS_DOMAIN_KEY_HASH_ALGO":                jsii.String(os.Getenv("JETS_DOMAIN_KEY_HASH_ALGO")),
 			"JETS_DOMAIN_KEY_HASH_SEED":                jsii.String(os.Getenv("JETS_DOMAIN_KEY_HASH_SEED")),
 			"JETS_DSN_SECRET":                          jsComp.RdsSecret.SecretName(),
+			"JETS_PIPELINE_HOLD_PARAMETER":             jsii.String(props.PipelineHoldParameterName()),
 			"JETS_ADMIN_EMAIL":                         jsii.String(os.Getenv("JETS_ADMIN_EMAIL")),
 			"CPIPES_DB_POOL_SIZE":                      jsii.String(os.Getenv("CPIPES_DB_POOL_SIZE")),
 			"JETS_REGION":                              jsii.String(os.Getenv("AWS_REGION")),
@@ -165,6 +166,7 @@ func (jsComp *JetStoreStackComponents) BuildRegisterKeyLambdas(scope constructs.
 				"JETS_DOMAIN_KEY_HASH_ALGO":                jsii.String(os.Getenv("JETS_DOMAIN_KEY_HASH_ALGO")),
 				"JETS_DOMAIN_KEY_HASH_SEED":                jsii.String(os.Getenv("JETS_DOMAIN_KEY_HASH_SEED")),
 				"JETS_DSN_SECRET":                          jsComp.RdsSecret.SecretName(),
+				"JETS_PIPELINE_HOLD_PARAMETER":             jsii.String(props.PipelineHoldParameterName()),
 				"JETS_ADMIN_EMAIL":                         jsii.String(os.Getenv("JETS_ADMIN_EMAIL")),
 				"CPIPES_DB_POOL_SIZE":                      jsii.String(os.Getenv("CPIPES_DB_POOL_SIZE")),
 				"JETS_REGION":                              jsii.String(os.Getenv("AWS_REGION")),
@@ -225,7 +227,9 @@ func (jsComp *JetStoreStackComponents) BuildRegisterKeyLambdas(scope constructs.
 				Target:         jsComp.SqsRegisterKeyLambda,
 			})
 		}
-		//* This may not be needed since LambdaExecutionRole should already have permissions to access kms key
-		jsComp.GrantEncryptDecryptExternalKmsKey(jsComp.SqsRegisterKeyLambda)
+		// No KMS grant here: the Lambda runs as LambdaExecutionRole, which has every key of
+		// GrantEncryptDecryptExternalKmsKey already (NewJetstoreOneStack). The grant this held
+		// until 2026-12-20 added the same statement to the same policy, which CDK drops as a
+		// duplicate, so the template is unchanged.
 	}
 }

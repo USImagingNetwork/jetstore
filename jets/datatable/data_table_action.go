@@ -1453,6 +1453,29 @@ func (ctx *DataTableContext) InsertRows(dataTableAction *DataTableAction, token 
 				return
 			}
 
+		case globalConfigStatements[dataTableAction.FromClauses[0].Table]:
+			// A global configuration is refused here, with the reason, rather
+			// than stored and then stopping every run it reaches (global_config.go).
+			if err = normaliseGlobalConfig(dataTableAction.Data[irow]); err != nil {
+				httpStatus = http.StatusBadRequest
+				return
+			}
+
+		case dataTableAction.FromClauses[0].Table == "client_registry":
+			// A client whose name differs from an existing one's only in
+			// letter case is refused here, naming it (client_name_case.go).
+			if httpStatus, err = ctx.clientNameCaseClash(dataTableAction.Data[irow]["client"]); err != nil {
+				return
+			}
+
+		case crossClientChecks[dataTableAction.FromClauses[0].Table]:
+			// No pipeline configuration reads another client's process input
+			// (pipeline_config_inputs.go).
+			if httpStatus, err = refuseCrossClientInputs(ctx.Dbpool, dataTableAction.FromClauses[0].Table,
+				dataTableAction.Data[irow]); err != nil {
+				return
+			}
+
 		case strings.HasSuffix(dataTableAction.FromClauses[0].Table, "user_git_profile"):
 			gitToken := dataTableAction.Data[irow]["git_token"]
 			if gitToken != nil && gitToken != "" {
@@ -1480,9 +1503,15 @@ func (ctx *DataTableContext) InsertRows(dataTableAction *DataTableAction, token 
 			}
 			if err != nil {
 				log.Printf("While inserting in table %s: %v", dataTableAction.FromClauses[0].Table, err)
-				if strings.Contains(err.Error(), "duplicate key value") {
+				if refusal := lowerClientViolation(dataTableAction.Data[irow]["client"], err); refusal != nil {
+					httpStatus, err = http.StatusBadRequest, refusal
+					return
+				} else if strings.Contains(err.Error(), "duplicate key value") {
 					httpStatus = http.StatusConflict
 					err = errors.New("duplicate key value")
+					return
+				} else if refusal := checkViolation(dataTableAction.FromClauses[0].Table, err); refusal != nil {
+					httpStatus, err = http.StatusBadRequest, refusal
 					return
 				} else {
 					httpStatus = http.StatusInternalServerError
@@ -1582,7 +1611,7 @@ func execQuery(dbpool querier, dataTableAction *DataTableAction, query *string) 
 	// fmt.Print("\n*** UI Query:\n", *query, "\n\n")
 	resultRows := make([][]any, 0, dataTableAction.Limit)
 	var columnDefs []DataTableColumnDef
-	rows, err := dbpool.Query(context.Background(), *query)
+	rows, err := dbpool.Query(context.Background(), *query, stringResultFormats())
 	if err != nil {
 		log.Printf("While executing dataTable query: %v", err)
 		return nil, nil, err

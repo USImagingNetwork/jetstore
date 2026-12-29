@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/artisoft-io/jetstore/jets/platformclient"
 	"github.com/artisoft-io/jetstore/jets/schema"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -38,17 +39,15 @@ func SaveClientConfig(dbpool *pgxpool.Pool, workspaceName, clientName, userEmail
 // AllClients is the client the export dialog sends to export every client.
 const AllClients = "*"
 
-// PlatformClients are the clients jets_init_db.sql writes itself, with their
-// process inputs. No workspace carries their configuration, so an export of
-// all clients leaves them out: a workspace script for one of them would write
-// JetStore's own rows a second time.
-var PlatformClients = []string{"Any", "JetsA"}
-
 // ExportableClients is every registered client but JetStore's own, by name:
-// the clients an export of all clients writes.
+// the clients an export of all clients writes. The platform clients
+// (platformclient.Names) are the clients jets_init_db.sql writes itself, with
+// their process inputs. No workspace carries their configuration, so an export
+// of all clients leaves them out: a workspace script for one of them would
+// write JetStore's own rows a second time.
 func ExportableClients(dbpool *pgxpool.Pool) ([]string, error) {
 	rows, err := dbpool.Query(context.Background(),
-		`SELECT client FROM jetsapi.client_registry WHERE client <> ALL($1) ORDER BY client`, PlatformClients)
+		`SELECT client FROM jetsapi.client_registry WHERE client <> ALL($1) ORDER BY client`, platformclient.Names())
 	if err != nil {
 		return nil, fmt.Errorf("while listing the clients to export: %v", err)
 	}
@@ -669,11 +668,18 @@ func getColumns(jetsSchema *map[string]schema.TableDefinition, skipKeyColumn boo
 // is kept, not dropped, because every client's existing scripts name it; the
 // scripts exported from now on simply do not.
 //
+// pipeline_config.max_rete_sessions_saved: deprecated 2026-12-14
+// (jets_schema.json). Nothing has read it since the rule servers were removed;
+// a rules step's jetrules_config.max_rete_sessions_saved decides. Kept for the
+// same reason. pipeline_config's rows are matched on the columns the script
+// writes (matchAll), so a row keeps its key and its stored value.
+//
 // This is a list rather than every column marked deprecated, deliberately:
 // process_config_key is deprecated too, and the export rewrites it as a
 // reference (processRef) rather than leaving it out.
 var notExported = map[string]map[string]bool{
-	"source_config": {"automated": true},
+	"source_config":   {"automated": true},
+	"pipeline_config": {"max_rete_sessions_saved": true},
 }
 
 // isExported reports whether an export writes the column: not last_update,

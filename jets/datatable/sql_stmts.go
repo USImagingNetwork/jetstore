@@ -25,6 +25,32 @@ var sqlInsertStmts = map[string]*SqlInsertDefinition{
 		ColumnKeys: []string{"client", "org", "details"},
 		Capability: "client_config",
 	},
+	// Global configuration: the schema provider of the workspace, of a client
+	// and of a client organization, the three lowest levels of the configuration
+	// of a pipeline run (jets/compute_pipes/global_config.go). Each sets the
+	// column of an existing row, and InsertRows checks the value first
+	// (normaliseGlobalConfig): "" stores NULL, which sets nothing. A save that
+	// does not change the value writes nothing, so it does not move last_update.
+	// workspace_registry.last_update is left alone: it is the time of the
+	// workspace's last registration, pull or compile.
+	"update/workspace_global_config": {
+		Stmt: `UPDATE jetsapi.workspace_registry SET schema_provider_json = NULLIF($1, '')
+		WHERE workspace_name = $2 AND schema_provider_json IS DISTINCT FROM NULLIF($1, '')`,
+		ColumnKeys: []string{"schema_provider_json", "workspace_name"},
+		Capability: "client_config",
+	},
+	"update/client_global_config": {
+		Stmt: `UPDATE jetsapi.client_registry SET (schema_provider_json, last_update) = (NULLIF($1, ''), DEFAULT)
+		WHERE client = $2 AND schema_provider_json IS DISTINCT FROM NULLIF($1, '')`,
+		ColumnKeys: []string{"schema_provider_json", "client"},
+		Capability: "client_config",
+	},
+	"update/org_global_config": {
+		Stmt: `UPDATE jetsapi.client_org_registry SET (schema_provider_json, last_update) = (NULLIF($1, ''), DEFAULT)
+		WHERE client = $2 AND org = $3 AND schema_provider_json IS DISTINCT FROM NULLIF($1, '')`,
+		ColumnKeys: []string{"schema_provider_json", "client", "org"},
+		Capability: "client_config",
+	},
 	// Client & Org Admin: "delete/client" deleted the client_registry row alone
 	// and left the client's orgs, configuration and data; removed 2026-12-04,
 	// when Purge Client replaced Delete Client (purge_client, client_purge.go).
@@ -180,13 +206,13 @@ var sqlInsertStmts = map[string]*SqlInsertDefinition{
 			(process_name, client, process_config_key, 
 				main_process_input_key, merged_process_input_keys, injected_process_input_keys, 
 				main_object_type, main_source_type, automated, description, 
-				max_rete_sessions_saved, rule_config_json, source_period_type, user_email, last_update) = 
-			($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, DEFAULT) 
-			WHERE key = $15`,
+				rule_config_json, source_period_type, user_email, last_update) = 
+			($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, DEFAULT) 
+			WHERE key = $14`,
 		ColumnKeys: []string{"process_name", "client", "process_config_key",
 			"main_process_input_key", "merged_process_input_keys", "injected_process_input_keys",
 			"main_object_type", "main_source_type", "automated", "description",
-			"max_rete_sessions_saved", "rule_config_json", "source_period_type", "user_email", "key"},
+			"rule_config_json", "source_period_type", "user_email", "key"},
 		Capability: "client_config",
 	},
 	"delete/pipeline_config": {
@@ -199,12 +225,12 @@ var sqlInsertStmts = map[string]*SqlInsertDefinition{
 			(process_name, client, process_config_key, 
 				main_process_input_key, merged_process_input_keys, injected_process_input_keys, 
 				main_object_type, main_source_type, automated, description, 
-				max_rete_sessions_saved, rule_config_json, source_period_type, user_email) 
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
+				rule_config_json, source_period_type, user_email) 
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
 		ColumnKeys: []string{"process_name", "client", "process_config_key",
 			"main_process_input_key", "merged_process_input_keys", "injected_process_input_keys",
 			"main_object_type", "main_source_type", "automated", "description",
-			"max_rete_sessions_saved", "rule_config_json", "source_period_type", "user_email"},
+			"rule_config_json", "source_period_type", "user_email"},
 		Capability: "client_config",
 	},
 

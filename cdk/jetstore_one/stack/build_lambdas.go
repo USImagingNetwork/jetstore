@@ -27,6 +27,10 @@ func (jsComp *JetStoreStackComponents) BuildLambdas(scope constructs.Construct, 
 	statusUpdateLambdaLogGroup := awslogs.NewLogGroup(stack, jsii.String("StatusUpdateLambdaLogGroup"), &awslogs.LogGroupProps{
 		Retention: awslogs.RetentionDays_THREE_MONTHS,
 	})
+	// The names of the failed-run metrics it writes, which the pipeline alarms watch
+	loaderFailedMetric, serverFailedMetric := props.FailedRunMetricNames()
+	// Its own role, holding what it does (status_update_role.go)
+	jsComp.StatusUpdateLambdaRole = jsComp.newStatusUpdateLambdaRole(stack)
 	// Define the lambda
 	jsComp.StatusUpdateLambda = awslambdago.NewGoFunction(stack, jsii.String("StatusUpdateLambda"), &awslambdago.GoFunctionProps{
 		Description: jsii.String("Lambda function to update job status with jetstore db"),
@@ -40,11 +44,13 @@ func (jsComp *JetStoreStackComponents) BuildLambdas(scope constructs.Construct, 
 			"JETS_DOMAIN_KEY_HASH_ALGO":                jsii.String(os.Getenv("JETS_DOMAIN_KEY_HASH_ALGO")),
 			"JETS_DOMAIN_KEY_HASH_SEED":                jsii.String(os.Getenv("JETS_DOMAIN_KEY_HASH_SEED")),
 			"JETS_DSN_SECRET":                          jsComp.RdsSecret.SecretName(),
+			"JETS_PIPELINE_HOLD_PARAMETER":             jsii.String(props.PipelineHoldParameterName()),
 			"JETS_REGION":                              jsii.String(os.Getenv("AWS_REGION")),
 			"JETS_PIVOT_YEAR_TIME_PARSING":             jsii.String(os.Getenv("JETS_PIVOT_YEAR_TIME_PARSING")),
 			"JETS_s3_INPUT_PREFIX":                     jsii.String(os.Getenv("JETS_s3_INPUT_PREFIX")),
 			"JETS_s3_OUTPUT_PREFIX":                    jsii.String(os.Getenv("JETS_s3_OUTPUT_PREFIX")),
 			"JETS_s3_STAGE_PREFIX":                     jsii.String(GetS3StagePrefix()),
+			"JETS_s3_RUN_MANIFEST_PREFIX":              jsii.String(GetS3RunManifestPrefix()),
 			"JETS_s3_SCHEMA_TRIGGERS":                  jsii.String(GetS3SchemaTriggersPrefix()),
 			"JETS_S3_KMS_KEY_ARN":                      jsii.String(os.Getenv("JETS_S3_KMS_KEY_ARN")),
 			"JETS_SENTINEL_FILE_NAME":                  jsii.String(os.Getenv("JETS_SENTINEL_FILE_NAME")),
@@ -64,10 +70,13 @@ func (jsComp *JetStoreStackComponents) BuildLambdas(scope constructs.Construct, 
 			"JETS_ADMIN_EMAIL":                         jsii.String(os.Getenv("JETS_ADMIN_EMAIL")),
 			"WORKSPACES_HOME":                          jsii.String("/tmp/workspaces"),
 			"WORKSPACE":                                jsii.String(os.Getenv("WORKSPACE")),
+			// The failed-run metrics the pipeline alarms watch (jetstore_alarms.go)
+			"JETS_LOADER_FAILED_METRIC": loaderFailedMetric,
+			"JETS_SERVER_FAILED_METRIC": serverFailedMetric,
 		},
 		MemorySize:     jsii.Number(256),
 		Timeout:        awscdk.Duration_Minutes(jsii.Number(15)),
-		Role:           jsComp.LambdaExecutionRole,
+		Role:           jsComp.StatusUpdateLambdaRole,
 		Vpc:            jsComp.Vpc,
 		VpcSubnets:     jsComp.PrivateSubnetSelection,
 		SecurityGroups: &[]awsec2.ISecurityGroup{jsComp.VpcEndpointsSg, jsComp.RdsAccessSg, jsComp.InternetAccessSg},
@@ -82,7 +91,6 @@ func (jsComp *JetStoreStackComponents) BuildLambdas(scope constructs.Construct, 
 	if descriptionTagName != nil {
 		awscdk.Tags_Of(jsComp.StatusUpdateLambda).Add(descriptionTagName, jsii.String("JetStore lambda to update the pipeline status upon completion"), nil)
 	}
-	jsComp.RdsSecret.GrantRead(jsComp.StatusUpdateLambda, nil)
 
 	// -----------------------------------------------
 	// Define the Secret Rotation lambda,rotating all secrets that require rotation

@@ -32,8 +32,12 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"slices"
+	"strings"
 
 	"github.com/artisoft-io/jetstore/jets/agentic/audit"
+	"github.com/artisoft-io/jetstore/jets/platformclient"
+	"github.com/artisoft-io/jetstore/jets/reportedevent"
 	"github.com/artisoft-io/jetstore/jets/schema"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -74,6 +78,13 @@ func MigrateSystemTables(ctx context.Context, dbpool *pgxpool.Pool) error {
 	if err := dec.Decode(&schemaDef); err != nil {
 		return fmt.Errorf("error while decoding jstore schema: %v", err)
 	}
+	if err = checkNewConstraints(dbpool, schemaDef); err != nil {
+		return err
+	}
+	clashes, err := checkNewUniqueIndexes(dbpool, schemaDef)
+	if err != nil {
+		return err
+	}
 	for i := range schemaDef {
 		log.Println("Got schema for", schemaDef[i].SchemaName, ".", schemaDef[i].TableName)
 		if schemaDef[i].Deleted {
@@ -86,6 +97,10 @@ func MigrateSystemTables(ctx context.Context, dbpool *pgxpool.Pool) error {
 			return fmt.Errorf("error while migrating jetstore schema: %v", err)
 		}
 	}
+	reportUniqueIndexClashes(dbpool, clashes)
+	if err = validateChecks(dbpool, schemaDef); err != nil {
+		return err
+	}
 	if err = syncColumnDefaults(ctx, dbpool, schemaDef); err != nil {
 		return err
 	}
@@ -94,6 +109,160 @@ func MigrateSystemTables(ctx context.Context, dbpool *pgxpool.Pool) error {
 	log.Println("Installing jetsapi.agent_audit (agentic audit store)")
 	if err = audit.InstallSchema(ctx, dbpool); err != nil {
 		return err
+	}
+	return nil
+}
+
+// checkNewConstraints counts, before any table is changed, the rows that each
+// CHECK constraint the migration adds would refuse. A constraint that some rows
+// violate is added NOT VALID (MarkCheckNotValid), so that the migration goes on
+// and the apiserver starts: rows written from then on are checked, and the
+// rows already there are not. A warning names the table, the constraint, the
+// count of rows and the query that finds them; validateChecks validates the
+// constraint at a later migration, once no row violates it.
+//
+// Until 2026-12-14 such a row stopped the migration before it changed any
+// table, and the apiserver, which migrates at its first start of a release,
+// did not start; the error was seen only in its log. The first CHECK
+// constraints, which keep an empty client out of the tables whose client names
+// a client, came on 2026-12-13.
+func checkNewConstraints(dbpool *pgxpool.Pool, schemaDef []schema.TableDefinition) error {
+	for i := range schemaDef {
+		violations, err := schemaDef[i].NewCheckViolations(dbpool)
+		if err != nil {
+			return fmt.Errorf("while checking the constraints the migration adds: %v", err)
+		}
+		for _, v := range violations {
+			schemaDef[i].MarkCheckNotValid(v.Constraint.Name)
+			log.Printf("WARNING: %s; the migration adds the constraint NOT VALID: rows written from now on are "+
+				"checked, these are not. Find them with SELECT * FROM %s WHERE NOT (%s), then correct or delete "+
+				"them; a later migration validates the constraint once none is left", v, v.Table, v.Expression)
+		}
+	}
+	return nil
+}
+
+// checkNewUniqueIndexes finds, before any table is changed, the unique
+// indexes the migration creates that rows already clash on
+// (NewUniqueIndexClashes), and makes UpdateTable skip each (SkipIndex), so
+// that the migration goes on and the apiserver starts. It logs a warning for
+// each, naming the clashing rows' values and the query that finds them, and
+// returns them for reportUniqueIndexClashes, which records them once the
+// tables are migrated. Every migration counts again, and the one that finds
+// no clash creates the index.
+//
+// The first is client_registry's unique index on lower(client), since
+// 2026-12-19: a client's init script is found by the lower-cased name
+// (process_config/<client>_workspace_init_db.sql), so two clients whose
+// names differ only in letter case read the same script.
+func checkNewUniqueIndexes(dbpool *pgxpool.Pool, schemaDef []schema.TableDefinition) ([]schema.UniqueIndexClash, error) {
+	var all []schema.UniqueIndexClash
+	for i := range schemaDef {
+		clashes, err := schemaDef[i].NewUniqueIndexClashes(dbpool)
+		if err != nil {
+			return nil, fmt.Errorf("while checking the unique indexes the migration creates: %v", err)
+		}
+		for _, c := range clashes {
+			schemaDef[i].SkipIndex(c.Index.IndexName)
+			log.Printf("WARNING: %s", uniqueIndexClashMessage(c))
+		}
+		all = append(all, clashes...)
+	}
+	return all, nil
+}
+
+// uniqueIndexClashMessage is the warning for a unique index the migration
+// does not create, logged and recorded in reported_event. Where
+// client_registry's names clash with a platform client's in another case, it
+// names the platform client as the one to keep (platformClientsToKeep).
+func uniqueIndexClashMessage(c schema.UniqueIndexClash) string {
+	keep := platformClientsToKeep(c)
+	if len(keep) == 0 {
+		return fmt.Sprintf("%s. Find them with %s, then rename or delete all but one row of each; "+
+			"a later migration creates the index once none is left", c, c.FindQuery)
+	}
+	return fmt.Sprintf("%s. Find them with %s, then rename or delete all but one row of each, keeping the "+
+		"platform client, which jets_init_db.sql writes at every base init and the platform's own "+
+		"configurations name: %s; a later migration creates the index once none is left",
+		c, c.FindQuery, strings.Join(keep, "; "))
+}
+
+// platformClientsToKeep is, for each group of a clash on client_registry's
+// lower(client) that holds a platform client's name in some case
+// (platformclient.Names: the clients jets_init_db.sql deletes and inserts
+// again into jetsapi.client_registry at every base init), what to do with it:
+// `keep Any and rename or delete any`. A group that lacks the platform client
+// itself, which a deletion leaves, gets the same advice, since the next base
+// init inserts it beside them while the index does not exist.
+// It is empty for any other clash, which gets the generic advice.
+func platformClientsToKeep(c schema.UniqueIndexClash) []string {
+	if c.Table != "jetsapi.client_registry" || c.Expressions != "lower(client)" {
+		return nil
+	}
+	var keep []string
+	for _, group := range c.Groups {
+		// A group is the clashing rows' clients joined with ", "
+		// (NewUniqueIndexClashes). A client name may hold one, but then a
+		// piece is not a platform client's name, and the group is not one.
+		names := strings.Split(group, ", ")
+		for _, p := range platformclient.Names() {
+			if slices.ContainsFunc(names, func(n string) bool { return strings.ToLower(n) != strings.ToLower(p) }) {
+				continue
+			}
+			var others []string
+			for _, n := range names {
+				if n != p {
+					others = append(others, n)
+				}
+			}
+			keep = append(keep, fmt.Sprintf("keep %s and rename or delete %s", p, strings.Join(others, ", ")))
+		}
+	}
+	return keep
+}
+
+// reportUniqueIndexClashes records in reported_event each unique index the
+// migration did not create (checkNewUniqueIndexes), once per migration while
+// rows clash on it. The table exists by now, since every table was updated.
+func reportUniqueIndexClashes(dbpool *pgxpool.Pool, clashes []schema.UniqueIndexClash) {
+	for _, c := range clashes {
+		reportedevent.ReportOrLog(context.Background(), dbpool, reportedevent.Event{
+			Severity: reportedevent.SeverityWarning,
+			Source:   reportedevent.SourceMigrateDb,
+			Code:     reportedevent.UniqueIndexNotCreated,
+			Message:  uniqueIndexClashMessage(c),
+			Details: map[string]any{"table": c.Table, "index": c.Index.IndexName,
+				"expression": c.Expressions, "clashes": c.Groups},
+		})
+	}
+}
+
+// validateChecks validates each CHECK constraint a table carries NOT VALID
+// that no row violates any more (ValidateChecks), and warns of each that some
+// rows still violate.
+func validateChecks(dbpool *pgxpool.Pool, schemaDef []schema.TableDefinition) error {
+	for i := range schemaDef {
+		remaining, err := schemaDef[i].ValidateChecks(dbpool)
+		if err != nil {
+			return err
+		}
+		for _, v := range remaining {
+			message := fmt.Sprintf("constraint %s of %s is NOT VALID: %d row(s) violate it (%s). Find them with "+
+				"SELECT * FROM %s WHERE NOT (%s), then correct or delete them; a later migration validates the "+
+				"constraint once none is left", v.Constraint.Name, v.Table, v.Rows, v.Constraint.Definition,
+				v.Table, v.Expression)
+			log.Printf("WARNING: %s", message)
+			// Recorded as well as logged, once per migration while it lasts: the
+			// table exists by now, since every table was updated above.
+			reportedevent.ReportOrLog(context.Background(), dbpool, reportedevent.Event{
+				Severity: reportedevent.SeverityWarning,
+				Source:   reportedevent.SourceMigrateDb,
+				Code:     reportedevent.CheckConstraintNotValid,
+				Message:  message,
+				Details: map[string]any{"table": v.Table, "constraint": v.Constraint.Name,
+					"expression": v.Expression, "rows": v.Rows},
+			})
+		}
 	}
 	return nil
 }

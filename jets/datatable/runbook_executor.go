@@ -59,6 +59,13 @@ package datatable
 // on_fail, so someone who holds the capability can retry it. There is no
 // service identity, and the admin is not used unless the admin is the person.
 //
+// **The one exception is a run a hub requested**, which starts as
+// RunbookHubControlUser (jets/hub/control). That user does not hold
+// workspace_ide, so a ddl with a preview is not previewed as it: the step
+// pauses for confirmation with its preview owed (preview_owed), and the
+// preview runs, with its capability check, as the person who asks for it
+// (Preview), before anyone may accept it.
+//
 // # What no step does
 //
 // No step calls a model, and none opens a connection other than to the
@@ -75,6 +82,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/artisoft-io/jetstore/jets/agentic/audit"
@@ -142,8 +150,13 @@ func DatabaseCapabilityChecker(dbpool *pgxpool.Pool) RunbookCapabilityChecker {
 }
 
 // RunbookExecutor drives runbook runs. One per apiserver.
+//
+// Its pool is the apiserver's, and follows it: a secret rotation or a
+// reconnection replaces the apiserver's pool and closes the old one, so the
+// apiserver hands the executor the new one (SetPool). An executor that kept
+// the pool it started with would list no runs from then on.
 type RunbookExecutor struct {
-	pool     *pgxpool.Pool
+	pool     atomic.Pointer[pgxpool.Pool]
 	jetstore RunbookJetStore
 	caps     RunbookCapabilityChecker
 	tick     time.Duration
@@ -152,15 +165,28 @@ type RunbookExecutor struct {
 	driving map[int64]bool
 	cancels map[int64]context.CancelFunc
 	wake    chan struct{}
+	// onRelease is called after a run a hub requested is released (Release).
+	onRelease func(runKey int64)
+}
+
+// SetReleaseHook sets the function Release calls, after its commit, for a run
+// a hub requested: the hub's control, which sends the result
+// (jets/hub/control). It must return quickly. Unset, nothing is called.
+func (e *RunbookExecutor) SetReleaseHook(fn func(runKey int64)) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.onRelease = fn
+}
+
+func (e *RunbookExecutor) releaseHook() func(runKey int64) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.onRelease
 }
 
 // NewRunbookExecutor makes an executor; Start starts its driver.
 func NewRunbookExecutor(dbpool *pgxpool.Pool, jetstore RunbookJetStore, caps RunbookCapabilityChecker) *RunbookExecutor {
-	if caps == nil {
-		caps = DatabaseCapabilityChecker(dbpool)
-	}
-	return &RunbookExecutor{
-		pool:     dbpool,
+	e := &RunbookExecutor{
 		jetstore: jetstore,
 		caps:     caps,
 		tick:     2 * time.Second,
@@ -168,7 +194,27 @@ func NewRunbookExecutor(dbpool *pgxpool.Pool, jetstore RunbookJetStore, caps Run
 		cancels:  map[int64]context.CancelFunc{},
 		wake:     make(chan struct{}, 1),
 	}
+	e.pool.Store(dbpool)
+	if caps == nil {
+		// The checker reads the executor's current pool, not the one it was
+		// made with.
+		e.caps = func(ctx context.Context, email, capability string) error {
+			return DatabaseCapabilityChecker(e.db())(ctx, email, capability)
+		}
+	}
+	return e
 }
+
+// db is the executor's current pool.
+func (e *RunbookExecutor) db() *pgxpool.Pool { return e.pool.Load() }
+
+// Pool is the executor's current pool.
+func (e *RunbookExecutor) Pool() *pgxpool.Pool { return e.db() }
+
+// SetPool points the executor at the apiserver's new pool, before the old one
+// is closed. A step already running on the old pool fails as it would on a
+// lost connection, and the next pass reads the run from the new one.
+func (e *RunbookExecutor) SetPool(dbpool *pgxpool.Pool) { e.pool.Store(dbpool) }
 
 var (
 	runbookExecutorMu sync.Mutex
@@ -217,7 +263,7 @@ func (e *RunbookExecutor) Wake() {
 }
 
 func (e *RunbookExecutor) driveAll(ctx context.Context) {
-	rows, err := e.pool.Query(ctx, `SELECT key FROM jetsapi.runbook_run
+	rows, err := e.db().Query(ctx, `SELECT key FROM jetsapi.runbook_run
 		WHERE status = $1 AND workspace_name = $2 ORDER BY key`, runbook.RunRunning, activeWorkspace())
 	if err != nil {
 		log.Printf("runbook executor: while listing running runs: %v", err)
@@ -271,7 +317,7 @@ func (e *RunbookExecutor) DriveRun(ctx context.Context, key int64) {
 // execConn takes a connection out of the pool for one step and the run's
 // advisory lock on it. ok is false when another task holds the lock.
 func (e *RunbookExecutor) execConn(ctx context.Context, key int64) (conn *pgx.Conn, ok bool, err error) {
-	c, err := e.pool.Acquire(ctx)
+	c, err := e.db().Acquire(ctx)
 	if err != nil {
 		return nil, false, fmt.Errorf("while acquiring a connection: %v", err)
 	}
@@ -909,6 +955,10 @@ func (e *RunbookExecutor) startExecution(ctx context.Context, tx pgx.Tx, run *rb
 // start_pipeline's resolved row; a put_schema_event's event and key; a
 // compile's workspace. The step stays pending while a preview runs (a preview
 // rolls back, so a restart in the middle of one costs nothing but the preview).
+//
+// A ddl's preview is not run as RunbookHubControlUser, the actor of a run a hub
+// requested: the step awaits confirmation with its preview owed, and Preview
+// runs it as the person who asks.
 func (e *RunbookExecutor) prepareConfirmation(ctx context.Context, tx pgx.Tx, run *rbRun, lr *loadedRunbook,
 	act *rbStep, step *runbook.Step, actor string, env runbook.MapEnv) (bool, stepWork, error) {
 	switch step.Type {
@@ -928,6 +978,11 @@ func (e *RunbookExecutor) prepareConfirmation(ctx context.Context, tx pgx.Tx, ru
 		sqlHash := sha256Of(text)
 		if !step.Preview {
 			return true, nil, e.awaitConfirmation(ctx, tx, run, act, actor, sentText, sqlHash, statements, bound, nil)
+		}
+		if actor == RunbookHubControlUser {
+			// The hub control user holds no workspace_ide and is given none: the
+			// preview is owed, and runs as the person who opens the step.
+			return true, nil, e.awaitConfirmationOwingPreview(ctx, tx, run, act, actor, sentText, sqlHash, statements, bound)
 		}
 		if err = e.checkStepCapability(ctx, actor, step.Type); err != nil {
 			return true, nil, e.failStep(ctx, tx, run, act, step, actor, "refused: preview: "+err.Error(), true)
@@ -993,6 +1048,18 @@ func nilIfEmpty(b []byte) any {
 
 func (e *RunbookExecutor) awaitConfirmation(ctx context.Context, tx pgx.Tx, run *rbRun, act *rbStep, actor,
 	sentText, sqlHash string, statements, bound, preview []byte) error {
+	return e.awaitConfirmationWith(ctx, tx, run, act, actor, sentText, sqlHash, statements, bound, preview, false)
+}
+
+// awaitConfirmationOwingPreview stops a ddl for confirmation with no preview
+// and its preview owed.
+func (e *RunbookExecutor) awaitConfirmationOwingPreview(ctx context.Context, tx pgx.Tx, run *rbRun, act *rbStep, actor,
+	sentText, sqlHash string, statements, bound []byte) error {
+	return e.awaitConfirmationWith(ctx, tx, run, act, actor, sentText, sqlHash, statements, bound, nil, true)
+}
+
+func (e *RunbookExecutor) awaitConfirmationWith(ctx context.Context, tx pgx.Tx, run *rbRun, act *rbStep, actor,
+	sentText, sqlHash string, statements, bound, preview []byte, previewOwed bool) error {
 	var sqlText, hash any
 	if sentText != "" {
 		sqlText = sentText
@@ -1001,8 +1068,10 @@ func (e *RunbookExecutor) awaitConfirmation(ctx context.Context, tx pgx.Tx, run 
 		hash = sqlHash
 	}
 	if err := setStep(ctx, tx, act.Key, `status = $1, sql = $2, sql_hash = coalesce($3, sql_hash),
-		statements = $4::jsonb, bound = $5::jsonb, preview = $6::jsonb, started_at = coalesce(started_at, now())`,
-		[]any{runbook.StepAwaitingConfirmation, sqlText, hash, nilIfEmpty(statements), nilIfEmpty(bound), nilIfEmpty(preview)},
+		statements = $4::jsonb, bound = $5::jsonb, preview = $6::jsonb, preview_owed = $7,
+		started_at = coalesce(started_at, now())`,
+		[]any{runbook.StepAwaitingConfirmation, sqlText, hash, nilIfEmpty(statements), nilIfEmpty(bound), nilIfEmpty(preview),
+			previewOwed},
 		actor, "awaiting_confirmation", ""); err != nil {
 		return err
 	}
@@ -1064,7 +1133,7 @@ func (e *RunbookExecutor) withRun(ctx context.Context, conn *pgx.Conn, key int64
 		// pgx closes a connection whose query a cancelled context interrupted
 		// (Abort). The record goes through the pool: it is guarded by the run's
 		// row lock and by the step row still reading running.
-		tx, err = e.pool.Begin(bg)
+		tx, err = e.db().Begin(bg)
 	} else {
 		tx, err = conn.Begin(bg)
 	}
@@ -1476,7 +1545,7 @@ func (e *RunbookExecutor) recordWaitCheck(conn *pgx.Conn, key int64, act *rbStep
 // paused. A run another live task is driving (its advisory lock is held) is
 // left alone. It returns the number of steps marked.
 func (e *RunbookExecutor) SweepInterrupted(ctx context.Context) (int, error) {
-	rows, err := e.pool.Query(ctx, `SELECT DISTINCT s.run_key FROM jetsapi.runbook_step_run s
+	rows, err := e.db().Query(ctx, `SELECT DISTINCT s.run_key FROM jetsapi.runbook_step_run s
 		JOIN jetsapi.runbook_run r ON r.key = s.run_key
 		WHERE s.status = $1 AND s.type <> 'repeat'`, runbook.StepRunning)
 	if err != nil {
@@ -1529,7 +1598,7 @@ func (e *RunbookExecutor) cancelRunning(ctx context.Context, key int64) {
 		cancel()
 		return
 	}
-	_, err := e.pool.Exec(ctx, `SELECT pg_cancel_backend(pid) FROM pg_stat_activity
+	_, err := e.db().Exec(ctx, `SELECT pg_cancel_backend(pid) FROM pg_stat_activity
 		WHERE application_name = $1 AND pid <> pg_backend_pid()`, runbookAppName(key))
 	if err != nil {
 		log.Printf("runbook run %d: while cancelling its statement: %v", key, err)

@@ -31,6 +31,7 @@ import {
   setIdFilter,
   updateHomeFilters,
 } from "../actions/homeFilters";
+import { resubmitPipeline } from "../actions/pipelineResubmit";
 import { downloadMapping, loadRawRows } from "../actions/fileMapping";
 import {
   readXlsxSheetOption,
@@ -667,6 +668,9 @@ describe("client_registry, end to end", () => {
     const h = setup();
     h.formState.setValue(0, "client", ["ACME"]);
     expect(await h.press("ufNext")).toBeNull();
+    // The client's global configuration first (2026-12-10), then its vendors.
+    expect(h.at()).toBe("client_config");
+    expect(await h.press("ufNext")).toBeNull();
     expect(h.at()).toBe("show_org");
     // `org.tc.json`'s where clause reads `client` as a scalar.
     expect(h.formState.getValue(0, "client")).toBe("ACME");
@@ -682,10 +686,68 @@ describe("client_registry, end to end", () => {
     expect(h.formFor("show_org").actions.map((a) => a.action)).toEqual(["ufPrevious"]);
     h.formState.setValue(0, "client", ["ACME"]);
     expect(await h.press("ufNext")).toBeNull();
+    expect(await h.press("ufNext")).toBeNull();
     expect(h.at()).toBe("show_org");
+    expect(await h.press("ufPrevious")).toBeNull();
+    expect(h.at()).toBe("client_config");
     expect(await h.press("ufPrevious")).toBeNull();
     expect(h.at()).toBe("select_client");
     expect(h.events).not.toContain("exit");
+  });
+
+  /**
+   * The client's global configuration (2026-12-10): a step between the client
+   * table and the vendors. The `client` table binds its hidden
+   * `schema_provider_json` column twice, to the field and to
+   * `client_global_config_read`, so Next posts only a changed value, and a user
+   * without `client_config` who only reads it still reaches the vendors.
+   */
+  describe("the client's global configuration step", () => {
+    const configPosts = (h: ReturnType<typeof setup>) =>
+      h.posts.filter((p) => (p.body["fromClauses"] as { table: string }[] | undefined)?.[0]?.table === "update/client_global_config");
+    const atStep = async (stored: string | null) => {
+      const h = setup();
+      h.formState.setValue(0, "client", ["GLOBEX"]);
+      h.formState.setValue(0, "schema_provider_json", stored === null ? null : [stored]);
+      h.formState.setValue(0, "client_global_config_read", stored === null ? null : [stored]);
+      expect(await h.press("ufNext")).toBeNull();
+      expect(h.at()).toBe("client_config");
+      return h;
+    };
+
+    it("posts nothing when the stored value is not changed", async () => {
+      const h = await atStep('{"encoding": "UTF-8"}');
+      expect(await h.press("ufNext")).toBeNull();
+      expect(h.at()).toBe("show_org");
+      expect(configPosts(h)).toEqual([]);
+    });
+
+    it("posts nothing when there is none and the field is left empty", async () => {
+      const h = await atStep(null);
+      h.formState.setValue(0, "schema_provider_json", "");
+      expect(await h.press("ufNext")).toBeNull();
+      expect(configPosts(h)).toEqual([]);
+    });
+
+    it("posts the client and the edited value, then treats it as stored", async () => {
+      const h = await atStep('{"encoding": "UTF-8"}');
+      h.formState.setValue(0, "schema_provider_json", '{"encoding": "ISO-8859-1"}');
+      expect(await h.press("ufNext")).toBeNull();
+      expect(h.at()).toBe("show_org");
+      expect(configPosts(h).map((p) => p.body["data"])).toEqual([
+        [{ client: "GLOBEX", schema_provider_json: '{"encoding": "ISO-8859-1"}' }],
+      ]);
+      expect(await h.press("ufPrevious")).toBeNull();
+      expect(await h.press("ufNext")).toBeNull();
+      expect(configPosts(h)).toHaveLength(1);
+    });
+
+    it("posts a cleared value, which the server stores as NULL", async () => {
+      const h = await atStep('{"encoding": "UTF-8"}');
+      h.formState.setValue(0, "schema_provider_json", null);
+      expect(await h.press("ufNext")).toBeNull();
+      expect(configPosts(h).map((p) => p.body["data"])).toEqual([[{ client: "GLOBEX", schema_provider_json: null }]]);
+    });
   });
 
   it("purges the client it posted, with the sessions the preview listed, not the one it has just cleared", async () => {
@@ -1001,7 +1063,9 @@ describe("start_pipeline, end to end", () => {
  */
 describe("home_filters, end to end", () => {
   const registry: EscapeRegistry = {
-    actions: { updateHomeFilters },
+    // `resubmitPipeline` since 2026-12-20: Resubmit's notification is the
+    // server's answer, which a `post` step drops (`pipelineResubmit.ts`).
+    actions: { updateHomeFilters, resubmitPipeline },
     initializers: { seedFromHomeFilters },
     rowInitializers: {},
     validators: { homeFiltersFormValidator },
@@ -1310,7 +1374,7 @@ describe("pipeline_config, end to end", () => {
     const h = setup();
     h.formState.setValue(0, "pcPipelineConfigTable", ["cfg-9"]);
     for (const key of ["key", "process_config_key", "main_object_type", "main_source_type", "description",
-      "max_rete_sessions_saved", "entity_rdf_type"]) h.formState.setValue(0, key, [`${key}-9`]);
+      "entity_rdf_type"]) h.formState.setValue(0, key, [`${key}-9`]);
     h.formState.setValue(0, "client", ["acme"]);
     h.formState.setValue(0, "process_name", ["loadFile"]);
     h.formState.setValue(0, "main_process_input_key", ["pi-1"]);
@@ -1372,7 +1436,6 @@ describe("pipeline_config, end to end", () => {
 
     expect(h.formState.getValue(0, "merged_process_input_keys")).toEqual([]);
     expect(h.formState.getValue(0, "injected_process_input_keys")).toEqual([]);
-    expect(h.formState.getValue(0, "max_rete_sessions_saved")).toBe("0");
     // `key` and `input_rdf_types::text`, not `process_config_key` and
     // `entity_rdf_type` — the columns the statement selects.
     expect(h.formState.getValue(0, "process_config_key")).toBe("pc-42");
@@ -1466,7 +1529,6 @@ describe("pipeline_config, end to end", () => {
       h.formState.setValue(0, "process_name", "loadFile");
       h.formState.setValue(0, "process_config_key", "pc-42");
       h.formState.setValue(0, "client", "acme");
-      h.formState.setValue(0, "max_rete_sessions_saved", "0");
       h.formState.setValue(0, "rule_config_json", "[]");
       h.formState.setValue(0, "source_period_type", "month_period");
       h.formState.setValue(0, "main_process_input_key", "pi-1");
@@ -1490,6 +1552,9 @@ describe("pipeline_config, end to end", () => {
     expect(inserted["merged_process_input_keys"]).toBe("{5,6}");
     expect(inserted["injected_process_input_keys"]).toBe("{}");
     expect(inserted["user_email"]).toBe("user@example.com");
+    // pipeline_config.max_rete_sessions_saved is deprecated: nothing reads it, and
+    // the flow no longer writes it (the column's default stands).
+    expect(inserted["max_rete_sessions_saved"]).toBeUndefined();
 
     const edit = setup();
     fill(edit);

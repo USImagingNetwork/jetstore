@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/artisoft-io/jetstore/jets/compute_pipes"
+	"github.com/artisoft-io/jetstore/jets/reportedevent"
 	"github.com/artisoft-io/jetstore/jets/utils"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -47,7 +48,18 @@ type StatusUpdate struct {
 	FailureClass             string
 	FailureSource            string
 	NotifyApiGatewayOverride string
+	// OnlyIfSubmitted makes CoordinateWork record nothing unless the run is still
+	// submitted. Set for a run recorded from its execution's status change event
+	// (execution_status_event.go): the execution may have ended while its own status
+	// update ran, or the sweep may have marked the run timed_out already. The status
+	// write is the claim (claimStatus), so of that update and the run's own, running
+	// at once, one records the run and the other records nothing.
+	OnlyIfSubmitted bool
 }
+
+// statusClaimHook, when set, runs just before CoordinateWork's status write; a test sets
+// it to order two status updates of one run.
+var statusClaimHook func(ca *StatusUpdate)
 
 // failureInfo is what updateStatus records about a failure: the prose, the class
 // the platform computed and the decoder arm that produced the prose. See
@@ -159,10 +171,41 @@ func (ca *StatusUpdate) applyNodeErrorMessage(nodeErrMessage string) {
 	}
 }
 
+// The status write is a claim
+// ---------------------------
+// Two status updates of one run can run at once: the run's own, from its state machine's
+// last task, and the one the execution end rule sends when the execution times out while
+// that task runs (execution_status_event.go). Until 2026-12-20 the second read the run's
+// status and then wrote its own, so both could record the run, the last write winning the
+// status and both writing the failed-run metric, the coordinator map, the loader status and
+// the registrations. Now the write itself is conditional, in one statement: the update whose
+// write changes the row records the run, and the other changes nothing and stops there.
+//
+//   - claimIfSubmitted, the execution end's: the run is still submitted. A run already
+//     recorded, or one the sweep marked timed_out (timeOutSubmittedSQL), is left as it is.
+//   - claimIfUnrecorded, the run's own: no status update has recorded the run yet, completed
+//     or failed. A run the sweep marked timed_out is recorded over, as it always was.
+//
+// The run's own update recorded over any status until then, and a run is recorded once by
+// its state machine, so the second condition changes only a run already recorded.
+const (
+	claimIfSubmitted  = `status = 'submitted'`
+	claimIfUnrecorded = `(status IS NULL OR status NOT IN ('completed', 'failed'))`
+)
+
 // updateStatus records the run's terminal status and, when the run carries one,
-// the failure. failure is nil for the statuses that have none, and the three
-// failure columns are then left null together rather than half written.
+// the failure, whatever the run's status. failure is nil for the statuses that have none,
+// and the three failure columns are then left null together rather than half written.
+// CoordinateWork claims the run instead (claimStatus).
 func updateStatus(dbpool *pgxpool.Pool, pipelineExecutionKey int, status string, failure *FailureInfo) error {
+	_, err := claimStatus(dbpool, pipelineExecutionKey, status, failure, "TRUE")
+	return err
+}
+
+// claimStatus is updateStatus if the run's status meets claim (claimIfSubmitted or
+// claimIfUnrecorded), and reports whether it recorded the status.
+func claimStatus(dbpool *pgxpool.Pool, pipelineExecutionKey int, status string, failure *FailureInfo,
+	claim string) (bool, error) {
 	// Record the status of the pipeline execution
 	log.Printf("Inserting status '%s' to pipeline_execution_status table", status)
 	var failureDetails, failureClass, failureSource *string
@@ -173,13 +216,21 @@ func updateStatus(dbpool *pgxpool.Pool, pipelineExecutionKey int, status string,
 	}
 	stmt := `UPDATE jetsapi.pipeline_execution_status
 		SET (status, failure_details, failure_class, failure_source, last_update) = ($1, $2, $3, $4, DEFAULT)
-		WHERE key = $5`
-	_, err := dbpool.Exec(context.Background(), stmt, status, failureDetails, failureClass, failureSource,
+		WHERE key = $5 AND ` + claim
+	tag, err := dbpool.Exec(context.Background(), stmt, status, failureDetails, failureClass, failureSource,
 		pipelineExecutionKey)
 	if err != nil {
-		return fmt.Errorf("error unable to set status in jetsapi.pipeline_execution status: %v", err)
+		return false, fmt.Errorf("error unable to set status in jetsapi.pipeline_execution status: %v", err)
 	}
-	return nil
+	return tag.RowsAffected() == 1, nil
+}
+
+// statusClaim is the condition of ca's status write (claimStatus).
+func (ca *StatusUpdate) statusClaim() string {
+	if ca.OnlyIfSubmitted {
+		return claimIfSubmitted
+	}
+	return claimIfUnrecorded
 }
 
 // outputsAreUsable reports whether a run that ended with status, as
@@ -253,6 +304,25 @@ func (ca *StatusUpdate) CoordinateWork() error {
 		return fmt.Errorf("error: StatusUpdate.CoordinateWork is expecting to have an opened db connections")
 	}
 
+	// A first look, so that a run already recorded costs no more than this read; the
+	// claim is the status write (claimStatus).
+	if ca.OnlyIfSubmitted {
+		var status string
+		err := ca.Dbpool.QueryRow(context.Background(),
+			`SELECT status FROM jetsapi.pipeline_execution_status WHERE key = $1`, ca.PeKey).Scan(&status)
+		switch {
+		case errors.Is(err, pgx.ErrNoRows):
+			log.Printf("No pipeline_execution_status row with key %d: nothing to record\n", ca.PeKey)
+			return nil
+		case err != nil:
+			return fmt.Errorf("while reading the status of pipeline_execution_status key %d: %v", ca.PeKey, err)
+		case status != "submitted":
+			log.Printf("The run with pipeline_execution_status key %d is already %s: not recorded %s\n",
+				ca.PeKey, status, ca.Status)
+			return nil
+		}
+	}
+
 	// Need to get the main input schema provider:
 	// 	- to see if there is an override on the notification template,
 	//	- to see if this pipeline execution is linked to a pipeeline map coordination (pipeline_coordinator_map),
@@ -263,6 +333,9 @@ func (ca *StatusUpdate) CoordinateWork() error {
 		return fmt.Errorf("while getting schema provider json from pipeline_execution_status: %v", err)
 	}
 	ca.SessionId = sessionId
+	// A compute pipes run with no cpipes env: its execution ended (OnlyIfSubmitted), or its
+	// sharding start failed. Until 2026-12-20 only the first.
+	ca.recoverLoaderEnv(sessionId, schemaProviderJson)
 	caOverride := ca.NotifyApiGatewayOverride
 	var schemaProvider *SchemaProviderShort
 	if len(schemaProviderJson) > 0 {
@@ -322,11 +395,16 @@ func (ca *StatusUpdate) CoordinateWork() error {
 
 	// NOTE 2024-05-13 Added Notification to API Gateway via env var CPIPES_STATUS_NOTIFICATION_ENDPOINT
 	// or CPIPES_STATUS_NOTIFICATION_ENDPOINT_JSON
-	// Ignore if the notification fails
-	ca.notifyApiGateway(schemaProvider)
+	// Ignore if the notification fails.
+	//
+	// Since 2026-12-20 it is sent once the status is recorded, so that a status update that
+	// loses the claim (claimStatus) sends none; until then it was sent before the status
+	// write. A status update that records nothing because it could not read the workers or
+	// write the status sends it all the same, as it did.
 
 	// Record the run's status in pipeline_execution_status
 	if countErr != nil {
+		ca.notifyApiGateway(schemaProvider)
 		return countErr
 	}
 	// runStatus is the status this function computed and recorded. Until
@@ -345,22 +423,38 @@ func (ca *StatusUpdate) CoordinateWork() error {
 	// "completed", "interrupted" or "failed", and a rule execution error is a
 	// row of process_errors on a completed worker. A run recorded "errors"
 	// before then still displays and filters as it did.
+	if statusClaimHook != nil {
+		statusClaimHook(ca)
+	}
 	var runStatus string
+	var recorded bool
 	switch {
 	case ca.Status == "failed":
 		runStatus = "failed"
-		err = updateStatus(ca.Dbpool, ca.PeKey, "failed", ca.failureInfo())
+		recorded, err = claimStatus(ca.Dbpool, ca.PeKey, "failed", ca.failureInfo(), ca.statusClaim())
 
 	default:
 		ca.Status = "completed"
 		runStatus = "completed"
-		err = updateStatus(ca.Dbpool, ca.PeKey, "completed", nil)
+		recorded, err = claimStatus(ca.Dbpool, ca.PeKey, "completed", nil, ca.statusClaim())
 	}
 	if err != nil {
+		ca.notifyApiGateway(schemaProvider)
 		err = fmt.Errorf("while updating process execution status: %v", err)
 		log.Printf("%s %s\n", sessionId, err)
 		return err
 	}
+	if !recorded {
+		// Another status update recorded the run first, or the sweep marked it timed_out
+		// (a claimIfSubmitted update): this one records nothing more.
+		log.Printf("%s The run with pipeline_execution_status key %d was recorded by another status update: not recorded %s\n",
+			sessionId, ca.PeKey, runStatus)
+		return nil
+	}
+	ca.notifyApiGateway(schemaProvider)
+	// The failed-run metric the stack's pipeline alarms watch, once the status is
+	// recorded (run_failed_metric.go)
+	ca.emitFailedRunMetric(sessionId, runStatus)
 
 	// The run manifest: what the run's document declared, and what the run
 	// wrote for each declaration.
@@ -382,13 +476,13 @@ func (ca *StatusUpdate) CoordinateWork() error {
 	// not land. One difference is worth naming and is why the log line says so:
 	// a missing channel detail row is detectable by arithmetic downstream
 	// (sum(child) != parent), and a missing manifest is indistinguishable from
-	// a run that never completed. **The log line is the whole of the signal.**
+	// a run that never completed. **So it is reported (reported_event) too.**
 	if ca.CpipesMode && runStatus == "completed" {
 		if err := compute_pipes.WriteRunManifest(context.Background(), ca.Dbpool, sessionId,
 			runStatus); err != nil {
-			log.Printf("%s NO RUN MANIFEST was written for this completed run, and nothing downstream "+
-				"can tell that from a run that did not complete -- this log line is the only signal: %v\n",
-				sessionId, err)
+			ca.reportWarning(sessionId, reportedevent.RunManifestNotWritten, fmt.Sprintf("NO RUN MANIFEST was written "+
+				"for this completed run, and nothing downstream can tell that from a run that did not complete: %v",
+				err), map[string]any{"error": err.Error()})
 		}
 	}
 
@@ -401,31 +495,17 @@ func (ca *StatusUpdate) CoordinateWork() error {
 			log.Printf("%s %s\n", sessionId, err)
 			return err
 		}
-		// The run's main input count and input span, shown on Pipeline Status.
-		// Additive: a failure is logged and the status update goes on.
+		// The run's main input count and span, on Pipeline Status: a failure is reported, the update goes on.
 		if err := UpdateRunInputSummary(context.Background(), ca.Dbpool, ca.PeKey); err != nil {
-			log.Printf("%s %v\n", sessionId, err)
+			ca.reportWarning(sessionId, reportedevent.RunInputSummaryNotWritten, err.Error(), nil)
 		}
 		ilkey := ca.CpipesEnv["$INPUT_LOADER_STATUS_KEY"]
 		if ilkey != nil {
-			// Update input_loader_status since process is "Jets_Loader"
-			// log.Printf("%s Updating input_loader_status status to '%s' for key %v\n", sessionId, ca.Status, ilkey)
-			stmt := `
-				UPDATE jetsapi.input_loader_status
-				SET
-					status = $1,
-					load_count = es.total_input_records_count,
-					bad_row_count = es.total_input_bad_records_count,
-          error_message = $2,
-					last_update = DEFAULT
-				FROM jetsapi.cpipes_execution_status_details AS es
-				WHERE	es.session_id = $3
-				  AND input_loader_status.key = $4
-				;`
-			_, err = ca.Dbpool.Exec(context.Background(), stmt, ca.Status, ca.FailureDetails, sessionId, ilkey)
+			// Update input_loader_status since process is "Jets_Loader", whether or not
+			// a worker finished (updateInputLoaderStatus, input_loader_status.go)
+			err = updateInputLoaderStatus(context.Background(), ca.Dbpool, ca.Status, ca.FailureDetails, sessionId, ilkey)
 			if err != nil {
-				log.Printf("%s while updating input_loader_status status:%s\n", sessionId, err)
-				err = fmt.Errorf("while updating input_loader_status status: %v", err)
+				log.Printf("%s %s\n", sessionId, err)
 				return err
 			}
 			// Register origin file to input_registry since process is "Jets_Loader".
@@ -444,7 +524,7 @@ func (ca *StatusUpdate) CoordinateWork() error {
 				log.Printf("%s Not registering the file of a '%s' load in input_registry\n", sessionId, ca.Status)
 				ctx := NewDataTableContext(ca.Dbpool, ca.UsingSshTunnel, ca.UsingSshTunnel, nil, nil)
 				if err := ctx.StartPendingTasks(); err != nil {
-					log.Printf("%s Warning: while starting pending task: %v", sessionId, err)
+					ca.reportWarning(sessionId, reportedevent.PendingTasksNotStarted, fmt.Sprintf("while starting pending task: %v", err), nil)
 				}
 			}
 		}
@@ -470,7 +550,8 @@ func (ca *StatusUpdate) CoordinateWork() error {
 	if schemaProvider != nil && len(schemaProvider.RequestID) > 0 {
 		err = ca.updatePipelineCoordinator(sessionId, schemaProvider)
 		if err != nil {
-			log.Printf("%s while updating pipeline coordinator: %v\n", sessionId, err)
+			ca.reportError(sessionId, reportedevent.PipelineCoordinatorUpdateFailed,
+				fmt.Sprintf("while updating pipeline coordinator: %v", err), map[string]any{"request_id": schemaProvider.RequestID})
 			return err
 		}
 	}
@@ -509,6 +590,48 @@ func (ca *StatusUpdate) CoordinateWork() error {
 	return nil
 }
 
+// recoverLoaderEnv gives a loader run's status update the loader's cpipes env when it has
+// none, from the run's main input schema provider, schemaProviderJson. The sharding starter
+// computes the env and puts it in the errorUpdate a later task's catch passes, so two status
+// updates of a compute pipes run carry none:
+//
+//   - one made from the execution's status change event (execution_status_event.go), whose
+//     arguments are the errorUpdate the apiserver passed in the execution input
+//     (startStateMachine);
+//   - the one the sharding start's own catch makes (runStartSharingTask, build_cpipes_sm.go),
+//     which passes that same errorUpdate: the start failed before it computed the env.
+//
+// Until 2026-12-20 only the first was given the env, and a loader run whose sharding start
+// failed wrote the server's failed-run metric and left its input_loader_status row as it was.
+//
+// A loader run's schema event is the one startLoader (pipeline_execution.go) registers, and
+// its env is where the starter's cpipes env began (prepareCpipesEnv): the keys a loader run's
+// failed status update reads ($INPUT_LOADER_STATUS_KEY, and those RegisterFileInputSource
+// reads) are the event's. So the run takes the path its own failed status update takes: the
+// loader's failed-run metric, input_loader_status, and the loaded file's registration.
+//
+// The env is given only when it names $INPUT_LOADER_STATUS_KEY, so a run that is not a loader
+// run is recorded as before, with no env. $SESSIONID, which the starter adds, is the run's.
+func (ca *StatusUpdate) recoverLoaderEnv(sessionId, schemaProviderJson string) {
+	if !ca.CpipesMode || ca.CpipesEnv != nil || schemaProviderJson == "" {
+		return
+	}
+	var provider struct {
+		Env map[string]any `json:"env"`
+	}
+	if err := json.Unmarshal([]byte(schemaProviderJson), &provider); err != nil {
+		log.Printf("%s WARNING the run's schema provider is not JSON, no loader env read from it: %v\n", sessionId, err)
+		return
+	}
+	if provider.Env["$INPUT_LOADER_STATUS_KEY"] == nil {
+		return
+	}
+	provider.Env["$SESSIONID"] = sessionId
+	ca.CpipesEnv = provider.Env
+	log.Printf("%s A loader run, input_loader_status key %v, read from its schema provider\n",
+		sessionId, provider.Env["$INPUT_LOADER_STATUS_KEY"])
+}
+
 // registerRunOutputs starts the pending tasks and registers a run's outputs in
 // input_registry, the domain tables of its process and, with
 // ${REGISTER_DB_TABLE}, its db_table, starting the automated pipelines each is
@@ -517,20 +640,23 @@ func (ca *StatusUpdate) registerRunOutputs(sessionId, schemaProviderJson string)
 	// Check for pending tasks ready to start
 	ctx := NewDataTableContext(ca.Dbpool, ca.UsingSshTunnel, ca.UsingSshTunnel, nil, nil)
 	if err := ctx.StartPendingTasks(); err != nil {
-		log.Printf("%s Warning: while starting pending task: %v", sessionId, err)
+		ca.reportWarning(sessionId, reportedevent.PendingTasksNotStarted, fmt.Sprintf("while starting pending task: %v", err), nil)
 	}
-	// Register outTables
+	// Register outTables. Every failure below fails the status update after the
+	// run's status was recorded, so it is reported too (reportError): nothing
+	// else in the database would show it.
 	outTables, err := GetOutputTables(ca.Dbpool, ca.PeKey)
 	if err != nil {
-		log.Printf("%s while getting output tables: %v", sessionId, err)
+		ca.reportError(sessionId, reportedevent.OutputRegistrationFailed, err.Error(), nil)
 		return err
 	}
 	// Register out tables
 	if outputsAreUsable(ca.Status) && len(outTables) > 0 && getOutputRecordCount(ca.Dbpool, ca.PeKey) > 0 {
 		err = ca.RegisterDomainTables()
 		if err != nil {
-			log.Printf("%s while registrying output tables: %v", sessionId, err)
-			return fmt.Errorf("while registrying out tables to input_registry: %v", err)
+			ca.reportError(sessionId, reportedevent.OutputRegistrationFailed,
+				fmt.Sprintf("while registering output tables: %v", err), map[string]any{"output_tables": outTables})
+			return fmt.Errorf("while registering out tables to input_registry: %v", err)
 		}
 	}
 	registerDbTable := ca.CpipesEnv["${REGISTER_DB_TABLE}"]
@@ -539,14 +665,15 @@ func (ca *StatusUpdate) registerRunOutputs(sessionId, schemaProviderJson string)
 		doIt, err := utils.ToIntWithEnv(registerDbTable, ca.CpipesEnv)
 		if err != nil {
 			err := fmt.Errorf("%s while parsing ${REGISTER_DB_TABLE} value '%v' to int: %v. Will skip registering db_table to input_registry", sessionId, registerDbTable, err)
-			log.Println(err)
+			ca.reportError(sessionId, reportedevent.OutputRegistrationFailed, err.Error(), nil)
 			return err
 		}
 		if doIt != 0 {
 			// Register db_table and session in input_registry
 			err = ca.RegisterDbTableInputSource(schemaProviderJson)
 			if err != nil {
-				log.Printf("%s while registering db_table to input_registry: %v", sessionId, err)
+				ca.reportError(sessionId, reportedevent.OutputRegistrationFailed,
+					fmt.Sprintf("while registering db_table to input_registry: %v", err), map[string]any{"source_type": "db_table"})
 				return fmt.Errorf("while registering db_table to input_registry: %v", err)
 			}
 		} else {

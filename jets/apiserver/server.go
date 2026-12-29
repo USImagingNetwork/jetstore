@@ -18,7 +18,11 @@ import (
 	"github.com/artisoft-io/jetstore/jets/datatable"
 	"github.com/artisoft-io/jetstore/jets/datatable/git"
 	"github.com/artisoft-io/jetstore/jets/datatable/wsfile"
+	"github.com/artisoft-io/jetstore/jets/hub/control"
+	hubingest "github.com/artisoft-io/jetstore/jets/hub/ingest"
+	"github.com/artisoft-io/jetstore/jets/hub/publish"
 	"github.com/artisoft-io/jetstore/jets/migratedb"
+	"github.com/artisoft-io/jetstore/jets/reportedevent"
 	"github.com/artisoft-io/jetstore/jets/schema"
 	"github.com/artisoft-io/jetstore/jets/sessionpurge"
 	"github.com/artisoft-io/jetstore/jets/user"
@@ -109,6 +113,10 @@ func (server *Server) executeUserDeletions() {
 	})
 	if err != nil {
 		log.Printf("runUserDeletions: %v; %s", err, report.Summary())
+		server.report(reportedevent.SeverityError, reportedevent.SessionDeletionsFailed,
+			map[string]any{"error": err.Error(), "summary": report.Summary()},
+			"a run of the user deletions stopped before it finished, and the sessions it did not reach stay queued: %v (%s)",
+			err, report.Summary())
 		return
 	}
 	if report.Done+report.Failed+report.Refused+report.NotReached+report.Skipped > 0 {
@@ -124,6 +132,27 @@ func jsonh(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
+// BackgroundRequestHeader marks a request the UI sends on a timer rather than
+// for something the user did: the top bar's pipeline hold status, and the
+// Detection and Run screens' re-reads while something runs. authh checks its
+// token as it checks any other and mints no new one, so a background request
+// never extends the session. Without it, a poll every 30 seconds on every
+// screen kept an idle tab signed in for ever. A session lasts
+// API_TOKEN_EXPIRATION_MIN from the last request the user made, and the UI
+// refreshes the token while the user is at work, a long mapping included
+// (jetsclient_ide/src/api/client.ts, refreshIfAged).
+const BackgroundRequestHeader = "X-Jets-Background"
+
+// authedAllowedHeaders are the request headers an authenticated route accepts
+// from another origin: its preflight must list the background marker too.
+const authedAllowedHeaders = "Content-Type, Authorization, " + BackgroundRequestHeader
+
+// isBackgroundRequest is true when the request carries the background marker
+// with any value.
+func isBackgroundRequest(r *http.Request) bool {
+	return r.Header.Get(BackgroundRequestHeader) != ""
+}
+
 // Middleware Function for validating jwt token
 func authh(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -132,6 +161,14 @@ func authh(next http.HandlerFunc) http.HandlerFunc {
 			// DEV
 			// log.Println("*** authh for",r.URL.Path,", Unauthorized")
 			ERROR(w, http.StatusUnauthorized, errors.New("Unauthorized"))
+			return
+		}
+		// A background request is answered with no token: addToken finds none,
+		// and the client keeps the one it has, which expires on time. A Token
+		// header the client sent itself is dropped, so it cannot be echoed back.
+		if isBackgroundRequest(r) {
+			r.Header.Del("Token")
+			next(w, r)
 			return
 		}
 		// DEV
@@ -304,11 +341,15 @@ func (server *Server) sweepInterruptedWork() {
 	var startedAt time.Time
 	if err := server.dbpool.QueryRow(context.Background(), "SELECT now()").Scan(&startedAt); err != nil {
 		log.Println("Warning: cannot read the database clock, interrupted work not swept:", err)
+		server.reportStartupStep("sweep_interrupted_work", err,
+			"interrupted work was not swept: the database clock could not be read: %v", err)
 		return
 	}
 	tests, workspaces, err := datatable.SweepInterruptedWork(server.dbpool, startedAt)
 	if err != nil {
 		log.Println("Warning: while sweeping interrupted work:", err)
+		server.reportStartupStep("sweep_interrupted_work", err,
+			"while sweeping the rules unit test runs and workspace actions a stopped apiserver left running: %v", err)
 	}
 	if tests > 0 || workspaces > 0 {
 		log.Printf("Swept interrupted work: %d rules unit test run(s), %d workspace action(s)", tests, workspaces)
@@ -392,8 +433,10 @@ func (server *Server) checkWorkspaceVersion() error {
 		err = wsfile.StashFiles(workspaceName)
 	}
 	if err != nil {
-		//* TODO Log to a new workspace error table to report in UI
 		log.Printf("Error while stashing workspace file: %v", err)
+		server.reportStartupStep("stash_workspace_files", err,
+			"the workspace files of %s were not stashed, so a revert to the deployed file may fail: %v",
+			workspaceName, err)
 	}
 
 	// Say which overrides of JetStore-owned assets hide a change JetStore has made
@@ -478,6 +521,8 @@ func (server *Server) checkWorkspaceVersion() error {
 		_, err = server.dbpool.Exec(context.Background(), stmt)
 		if err != nil {
 			log.Printf("while inserting active workspace into workspace_registry table: %v, ignored", err)
+			server.reportStartupStep("register_active_workspace", err,
+				"the active workspace %s was not written to workspace_registry: %v", workspaceName, err)
 		}
 	}
 
@@ -513,6 +558,9 @@ func (server *Server) checkWorkspaceVersion() error {
 		// it from local repo.
 		if overridesApplied, err = workspace.SyncWorkspaceFiles(server.dbpool, workspaceName, "", true, true); err != nil {
 			log.Println("Error (ignored) while synching workspace file from database:", err)
+			server.reportStartupStep("sync_workspace_files", err,
+				"the overrides of workspace %s were not all read from the database before the compile: %v",
+				workspaceName, err)
 			// How far the sync got is unknown, so the local tree may hold overrides.
 			overridesApplied = true
 		}
@@ -524,6 +572,9 @@ func (server *Server) checkWorkspaceVersion() error {
 		// Download overriten workspace files from database if any, not skipping sqlite/tgz files to get latest in case it was recompiled
 		if _, err = workspace.SyncWorkspaceFiles(server.dbpool, workspaceName, "", false, false); err != nil {
 			log.Println("Error (ignored) while synching workspace file from database:", err)
+			server.reportStartupStep("sync_workspace_files", err,
+				"the overrides and compiled workspace of %s were not all read from the database, so this task may run "+
+					"its image's workspace rather than the deployed one: %v", workspaceName, err)
 		}
 		// NOT Recompiling workspace, hence return here
 		return nil
@@ -667,7 +718,8 @@ func listenAndServe() error {
 	if err != nil {
 		return fmt.Errorf("while opening db connection: %v", err)
 	}
-	defer server.dbpool.Close()
+	// The pool open at exit, which a secret rotation may have replaced.
+	defer func() { server.dbpool.Close() }()
 
 	// Check that JetStore schema exist
 	err = server.checkJetStoreSchema()
@@ -708,15 +760,36 @@ func listenAndServe() error {
 	// interrupted and its run paused, and nothing reruns on its own. The sweep
 	// leaves alone a run another live apiserver task is driving.
 	runbookExec := datatable.NewRunbookExecutor(server.dbpool,
-		datatable.RunbookDataTableOps{Ctx: datatable.NewDataTableContext(server.dbpool, globalDevMode, *usingSshTunnel, unitTestDir, adminEmail)},
+		datatable.RunbookDataTableOps{
+			Ctx:  datatable.NewDataTableContext(server.dbpool, globalDevMode, *usingSshTunnel, unitTestDir, adminEmail),
+			Pool: func() *pgxpool.Pool { return server.dbpool },
+		},
 		nil)
 	if n, err := runbookExec.SweepInterrupted(context.Background()); err != nil {
 		log.Println("Warning: while sweeping interrupted runbook steps:", err)
+		server.reportStartupStep("sweep_interrupted_runbook_steps", err,
+			"the runbook steps a stopped apiserver left running were not swept, so their runs may read running: %v", err)
 	} else if n > 0 {
 		log.Printf("Swept interrupted work: %d runbook step(s) interrupted, their runs paused", n)
 	}
 	datatable.SetRunbookExecutor(runbookExec)
 	runbookExec.Start(context.Background())
+
+	// jets/hub/ingest: on a hub (JETS_HUB_ENABLED=true), the loop that reads the
+	// spokes' batches into the jetsapi.hub_* tables and writes the hub's alarm
+	// metrics. With the setting unset it starts nothing.
+	hubingest.Start(context.Background(), server.dbpool)
+
+	// jets/hub/publish: the hub publisher, which sends this stack's telemetry to
+	// its parent hub. It starts only when the stack is a spoke with a publish
+	// interval (JETS_HUB_STACK_ID, JETS_HUB_BUCKET, JETS_HUB_PUBLISH_INTERVAL_MIN),
+	// and never stops the apiserver.
+	publish.Start(context.Background(), server.dbpool)
+
+	// jets/hub/control: a spoke's poll for its hub's requests, and a hub's
+	// intake of its spokes' acks and results, each started only when its
+	// settings are set (JETS_HUB_POLL_INTERVAL_MIN, JETS_HUB_ENABLED).
+	control.Start(context.Background(), runbookExec)
 
 	// Check workspace version, compile workspace if needed
 	err = server.checkWorkspaceVersion()
@@ -729,6 +802,12 @@ func listenAndServe() error {
 	if err != nil {
 		return fmt.Errorf("while calling checkDomainTablesVersion: %v", err)
 	}
+
+	// The pipeline configurations reading another client's process input, a
+	// warning each in jetsapi.reported_event. After the client scripts a new
+	// release may have run; never fatal, since an installation may hold such
+	// rows from before the save and the load refused them.
+	server.reportCrossClientPipelines()
 
 	// Check that the users table and admin user exists
 	err = server.initUsers()
@@ -795,21 +874,21 @@ func listenAndServe() error {
 	// DataTable route
 	dataTableOptions := OptionConfig{Origin: "",
 		AllowedMethods: "POST, OPTIONS",
-		AllowedHeaders: "Content-Type, Authorization"}
+		AllowedHeaders: authedAllowedHeaders}
 	server.Router.HandleFunc("/dataTable", dataTableOptions.options).Methods("OPTIONS")
 	server.Router.HandleFunc("/dataTable", jsonh(corsh(authh(server.DoDataTableAction)))).Methods("POST")
 
 	// RegisterFileKey route
 	registerFileKeyOptions := OptionConfig{Origin: "",
 		AllowedMethods: "POST, OPTIONS",
-		AllowedHeaders: "Content-Type, Authorization"}
+		AllowedHeaders: authedAllowedHeaders}
 	server.Router.HandleFunc("/registerFileKey", registerFileKeyOptions.options).Methods("OPTIONS")
 	server.Router.HandleFunc("/registerFileKey", jsonh(corsh(authh(server.DoRegisterFileKeyAction)))).Methods("POST")
 
 	// PurgeData route
 	purgeDataOptions := OptionConfig{Origin: "",
 		AllowedMethods: "POST, OPTIONS",
-		AllowedHeaders: "Content-Type, Authorization"}
+		AllowedHeaders: authedAllowedHeaders}
 	server.Router.HandleFunc("/purgeData", purgeDataOptions.options).Methods("OPTIONS")
 	server.Router.HandleFunc("/purgeData", jsonh(corsh(authh(server.DoPurgeDataAction)))).Methods("POST")
 
@@ -818,9 +897,18 @@ func listenAndServe() error {
 	// inside DoInferServerAction.
 	inferServerOptions := OptionConfig{Origin: "",
 		AllowedMethods: "POST, OPTIONS",
-		AllowedHeaders: "Content-Type, Authorization"}
+		AllowedHeaders: authedAllowedHeaders}
 	server.Router.HandleFunc("/inferServer", inferServerOptions.options).Methods("OPTIONS")
 	server.Router.HandleFunc("/inferServer", jsonh(corsh(authh(server.DoInferServerAction)))).Methods("POST")
+
+	// Pipeline hold route -- the top bar's Pipeline starts dot and dialog.
+	// Note: authh validates the token only; the pipeline_hold capability is
+	// checked inside DoPipelineHoldAction, for set only.
+	pipelineHoldOptions := OptionConfig{Origin: "",
+		AllowedMethods: "POST, OPTIONS",
+		AllowedHeaders: authedAllowedHeaders}
+	server.Router.HandleFunc("/pipelineHold", pipelineHoldOptions.options).Methods("OPTIONS")
+	server.Router.HandleFunc("/pipelineHold", jsonh(corsh(authh(server.DoPipelineHoldAction)))).Methods("POST")
 
 	// Agentic supervision route — proposal staging, approval decisions and run
 	// transcripts for the Workspace IDE.
@@ -828,7 +916,7 @@ func listenAndServe() error {
 	// checked inside DoAgenticAction, following the InferServer route above.
 	agenticOptions := OptionConfig{Origin: "",
 		AllowedMethods: "POST, OPTIONS",
-		AllowedHeaders: "Content-Type, Authorization"}
+		AllowedHeaders: authedAllowedHeaders}
 	server.Router.HandleFunc("/agentic", agenticOptions.options).Methods("OPTIONS")
 	server.Router.HandleFunc("/agentic", jsonh(corsh(authh(server.DoAgenticAction)))).Methods("POST")
 
@@ -838,15 +926,24 @@ func listenAndServe() error {
 	// step checks its own capability when it runs.
 	runbookOptions := OptionConfig{Origin: "",
 		AllowedMethods: "POST, OPTIONS",
-		AllowedHeaders: "Content-Type, Authorization"}
+		AllowedHeaders: authedAllowedHeaders}
 	server.Router.HandleFunc("/runbook", runbookOptions.options).Methods("OPTIONS")
 	server.Router.HandleFunc("/runbook", jsonh(corsh(authh(server.DoRunbookAction)))).Methods("POST")
+
+	// jets/hub/control: a hub's requests to its spokes (api_hub_request.go).
+	// authh validates the token only; the hub_request capability is checked
+	// inside DoHubRequestAction, which answers 404 on a stack that is not a hub.
+	hubRequestOptions := OptionConfig{Origin: "",
+		AllowedMethods: "POST, OPTIONS",
+		AllowedHeaders: authedAllowedHeaders}
+	server.Router.HandleFunc("/hubRequest", hubRequestOptions.options).Methods("OPTIONS")
+	server.Router.HandleFunc("/hubRequest", jsonh(corsh(authh(server.DoHubRequestAction)))).Methods("POST")
 
 	// Documentation session: sets the cookie that /docs/ requires (static_docs.go).
 	// Answers 204 with no body; jsonh is kept for authh's 401 body.
 	docsSessionOptions := OptionConfig{Origin: "",
 		AllowedMethods: "POST, OPTIONS",
-		AllowedHeaders: "Content-Type, Authorization"}
+		AllowedHeaders: authedAllowedHeaders}
 	server.Router.HandleFunc("/docsSession", docsSessionOptions.options).Methods("OPTIONS")
 	server.Router.HandleFunc("/docsSession", jsonh(corsh(authh(docsSession)))).Methods("POST")
 
@@ -900,6 +997,10 @@ func listenAndServe() error {
 		return fmt.Errorf("while getting last rotation from database: %v", err)
 	}
 
+	// Start the pending tasks soon after the pipeline hold is released
+	// (api_pipeline_hold.go); nothing in dev mode or without a hold.
+	server.watchPipelineHold()
+
 	// Start a background tasks to identify timed out and pending tasks and watch for secret rotation
 	if !globalDevMode {
 		go func() {
@@ -908,27 +1009,15 @@ func listenAndServe() error {
 				hbaErrCount = 0
 
 				// Check if the secrets have rotated
-				tm, err := server.GetLastSecretRotation()
-				if err != nil {
-					log.Println("Warning: while getting last time the secret were rotated from db:", err)
-					err = nil
-				}
-				if tm != nil {
-					if server.LastSecretRotation == nil || tm.After(*server.LastSecretRotation) {
-						// The secrets have rotated, update the cached value of the secerts
-						err = server.SecretsRotated()
-						if err != nil {
-							log.Println("Warning: while SecretsRotated:", err)
-							err = nil
-						}
-						server.LastSecretRotation = tm
-					}
-				}
+				server.checkSecretRotation(server.SecretsRotated)
 
 				// Start pending task and check for timeouts
-				err = datatable.NewDataTableContext(server.dbpool, false, false, nil, nil).StartPendingTasks()
+				err := datatable.NewDataTableContext(server.dbpool, false, false, nil, nil).StartPendingTasks()
 				if err != nil {
 					log.Println("Warning: while StartPendingTasks:", err)
+					server.report(reportedevent.SeverityWarning, reportedevent.PendingTasksNotStarted,
+						map[string]any{"error": err.Error(), "trigger": "hourly"},
+						"the hourly start of the pending pipelines failed; the next status update or hour tries again: %v", err)
 					err = nil
 				}
 
@@ -965,6 +1054,29 @@ func listenAndServe() error {
 
 var hbaErrCount int
 
+// checkSecretRotation reloads the secrets with reload when they rotated since
+// the last reload. The rotation is taken as seen only once reload succeeds, so
+// a failed reload is reported (secret_rotation_failed) and tried again at the
+// next check rather than never.
+func (server *Server) checkSecretRotation(reload func() error) {
+	tm, err := server.GetLastSecretRotation()
+	if err != nil {
+		log.Println("Warning: while getting last time the secret were rotated from db:", err)
+	}
+	if tm == nil || (server.LastSecretRotation != nil && !tm.After(*server.LastSecretRotation)) {
+		return
+	}
+	if err = reload(); err != nil {
+		log.Println("Warning: while SecretsRotated:", err)
+		server.report(reportedevent.SeverityError, reportedevent.SecretRotationFailed,
+			map[string]any{"error": err.Error(), "rotated_at": tm.UTC().Format(time.RFC3339)},
+			"the secrets rotated at %s and this apiserver task did not reload them; it tries again "+
+				"next hour: %v", tm.UTC().Format(time.RFC3339), err)
+		return
+	}
+	server.LastSecretRotation = tm
+}
+
 func (server *Server) GetLastSecretRotation() (tm *time.Time, err error) {
 	var sqltm sql.NullTime
 	err = server.dbpool.QueryRow(context.Background(), "SELECT MAX(last_update) FROM jetsapi.secret_rotation").Scan(&sqltm)
@@ -987,18 +1099,12 @@ func (server *Server) GetLastSecretRotation() (tm *time.Time, err error) {
 					log.Println(err)
 					return nil, err
 				}
-				// reset the db connection
-				server.dbpool.Close()
-				server.dbpool, err = pgxpool.New(context.Background(), *dsn)
-				if err != nil {
+				// Reset the db connection with the database secret's current
+				// value (reopenPool): the new pool before the old is closed,
+				// the runbook executor and the restricted logins with it
+				// (replacePool).
+				if err = server.reopenPool(); err != nil {
 					err = fmt.Errorf("while re-opening db connection in GetLastSecretRotation: %v", err)
-					log.Println(err)
-					return nil, err
-				}
-				// The restricted logins' pools copy this pool's connection
-				// settings, so they are reopened with it.
-				if err = datatable.EnsureRestrictedLogins(context.Background(), server.dbpool); err != nil {
-					err = fmt.Errorf("while re-opening the restricted database logins: %v", err)
 					log.Println(err)
 					return nil, err
 				}

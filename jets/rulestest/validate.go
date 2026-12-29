@@ -30,15 +30,10 @@ const (
 
 // topLevelOnly are the fields of TestDefinition that are refused anywhere else
 // with a message naming where they belong.
-var topLevelOnly = map[string]bool{"legacy": true, "compare_engines": true, "expect": true}
+var topLevelOnly = map[string]bool{"legacy": true, "compare_engines": true, "expect": true, "reference_db": true}
 
 // RdfTypes are the type names ParseRdfNodeValue reads.
 var RdfTypes = []string{"null", "bn", "resource", "int", "bool", "long", "uint", "ulong", "double", "text", "date", "datetime"}
-
-// NoTruthMainOnExist was the C++ engine's rule_config switch,
-// deleted with the LEGACY retraction mode: a rule_config that still turns it on is
-// refused here, and by the engine at session start.
-const NoTruthMainOnExist = "_0:no_truth_main_on_exist"
 
 // GoEngineRetired names the retirement of the Go JetRules engine in the message a
 // request for it fails with: use_jet_rules_go or compare_engines in a test, -engine go
@@ -318,27 +313,6 @@ func checkTypedValue(v map[string]any, ptr string) []wsvalidate.Finding {
 	return findings
 }
 
-// SetsNoTruthMainOnExist reports whether a rule_config row turns on the deleted
-// _0:no_truth_main_on_exist: any value but {"value": "0", "type": <an integer
-// type>}, which asks for what remains.
-func SetsNoTruthMainOnExist(rc map[string]any) bool {
-	v, present := rc[NoTruthMainOnExist]
-	return present && !isIntegerZero(v)
-}
-
-func isIntegerZero(v any) bool {
-	m, ok := v.(map[string]any)
-	if !ok {
-		return false
-	}
-	switch m["type"] {
-	case "int", "long", "uint", "ulong":
-		n, err := strconv.ParseInt(fmt.Sprint(m["value"]), 10, 64)
-		return err == nil && n == 0
-	}
-	return false
-}
-
 func isRdfType(t string) bool {
 	for _, k := range RdfTypes {
 		if t == k {
@@ -369,6 +343,11 @@ func validateDefinition(td *TestDefinition, raw map[string]any) []wsvalidate.Fin
 		f = append(f, errorf(CodeRefused, "/legacy/"+name,
 			"legacy.%s: true asks for a LEGACY retraction behaviour: %s; remove it or set it to false",
 			name, LegacyRetractionDeleted))
+	}
+	if td.ReferenceDb != "" {
+		if msg := relativePathProblem(td.ReferenceDb); msg != "" {
+			f = append(f, errorf(CodeInvalidValue, "/reference_db", "reference_db: %s", msg))
+		}
 	}
 	f = append(f, validateJetrulesConfig(td, raw)...)
 	if len(td.InputSessions) == 0 {
@@ -443,11 +422,6 @@ func validateJetrulesConfig(td *TestDefinition, raw map[string]any) []wsvalidate
 			default:
 				f = append(f, errorf(CodeInvalidValue, kptr,
 					`a rule_config value is a string (text) or {"value": "...", "type": "..."}`))
-			}
-			if key == NoTruthMainOnExist && SetsNoTruthMainOnExist(rc) {
-				f = append(f, errorf(CodeRefused, kptr,
-					"%s turned off truth maintenance on exist and exist_not filters: %s; remove it",
-					NoTruthMainOnExist, LegacyRetractionDeleted))
 			}
 		}
 	}
@@ -544,7 +518,7 @@ func relativePathProblem(p string) string {
 	case strings.TrimSpace(p) == "":
 		return "an input file name is empty"
 	case filepath.IsAbs(p):
-		return fmt.Sprintf("%q is absolute; input files are relative to the test definition's directory", p)
+		return fmt.Sprintf("%q is absolute; a test's files are relative to the test definition's directory", p)
 	case !filepath.IsLocal(p):
 		return fmt.Sprintf("%q leaves the test definition's directory", p)
 	}
@@ -553,6 +527,17 @@ func relativePathProblem(p string) string {
 
 func checkInputFiles(td *TestDefinition, dir string) []wsvalidate.Finding {
 	var f []wsvalidate.Finding
+	if td.ReferenceDb != "" && relativePathProblem(td.ReferenceDb) == "" {
+		st, err := os.Stat(filepath.Join(dir, td.ReferenceDb))
+		switch {
+		case err != nil:
+			f = append(f, errorf(CodeMissingFile, "/reference_db",
+				"reference database %q not found beside the test definition", td.ReferenceDb))
+		case st.IsDir():
+			f = append(f, errorf(CodeInvalidValue, "/reference_db",
+				"reference_db %q is a directory, not a SQLite file", td.ReferenceDb))
+		}
+	}
 	for i := range td.InputSessions {
 		for j, in := range td.InputSessions[i].Input {
 			if relativePathProblem(in) != "" {

@@ -12,7 +12,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/artisoft-io/jetstore/jets/schema"
 	"github.com/artisoft-io/jetstore/jets/utils"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -40,7 +39,7 @@ func (cpCtx *ComputePipesContext) StartComputePipes(dbpool *pgxpool.Pool,
 			cpErr := errors.New(buf.String())
 			log.Println(cpErr)
 			cpCtx.ErrCh <- cpErr
-			close(cpCtx.Done)
+			closeDone(cpCtx.Done)
 			close(cpCtx.ChResults.Copy2DbResultCh)
 			close(cpCtx.ChResults.WritePartitionsResultCh)
 			close(cpCtx.ChResults.JetrulesWorkerResultCh)
@@ -74,7 +73,7 @@ func (cpCtx *ComputePipesContext) StartComputePipes(dbpool *pgxpool.Pool,
 		if err != nil {
 			log.Println("error in lookupManager.PrepareLookupTables:", err)
 			cpCtx.ErrCh <- err
-			close(cpCtx.Done)
+			closeDone(cpCtx.Done)
 		}
 	}()
 
@@ -93,35 +92,36 @@ func (cpCtx *ComputePipesContext) StartComputePipes(dbpool *pgxpool.Pool,
 			goto gotError
 		}
 		mainInputSchemaProvider.SetParquetSchema(inputParquetSchema)
-		// Get the columns from the schema
-		parquetColumns := inputParquetSchema.Columns()
-		if len(parquetColumns) == 0 {
-			cpErr = fmt.Errorf("error: input_parquet_schema has no columns")
+		// The main input's columns are the read's: it resolved them from this
+		// schema, once, before handing the schema over (resolveParquetMainInput,
+		// parquet_main_input.go). With none declared they are the first file's
+		// columns, then the partfile_key_component columns, then the columns
+		// added to input_row, the order the read gives a record its values in and
+		// the sharding start appends to declared columns; either way they are made
+		// unique, the originals kept. Here they are read, not written.
+		//
+		// Until 2026-12-13 they were written here, from the schema, while the read
+		// went on to the node's next file and read them there: a data race. With
+		// none declared, the casts to the domain class had also been built from no
+		// columns, before the first file was read, and its first value panicked.
+		// Until 2026-12-13 too, the input_row columns came first, which named each
+		// group's values with the other's columns.
+		irc, ircErr := cpCtx.inputRowColumnsOfSchema(inputParquetSchema)
+		if ircErr != nil {
+			cpErr = ircErr
 			goto gotError
 		}
-		// Ensure the mainInput.InputColumns is properly initialized
-		if len(mainInput.InputColumns) == 0 {
-			mainInput.InputColumns = parquetColumns
-			mainInput.InputColumns = append(mainInput.InputColumns, cpCtx.AddionalInputHeaders...)
-			// Add the headers from the partfile_key_component
-			for i := range cpCtx.CpConfig.Context {
-				if cpCtx.CpConfig.Context[i].Type == "partfile_key_component" {
-					mainInput.InputColumns = append(mainInput.InputColumns, cpCtx.CpConfig.Context[i].Key)
-				}
-			}
-		}
-		// Ensure the input columns are unique, if not make them unique and keep the original in InputColumnsOriginal
-		headersUniquefied := schema.NewHeadersUniquefied(mainInput.InputColumns)
-		mainInput.InputColumns = headersUniquefied.UniqueHeaders
-
-		// Prepare and save the input row columns and parquet schema in the cpipes_execution_status table
-		irc := InputRowColumns{
-			MainInput: mainInput.InputColumns,
-		}
-		if headersUniquefied.Modified {
-			irc.OriginalHeaders = headersUniquefied.OriginalHeaders
-			mainInput.OriginalInputColumns = headersUniquefied.OriginalHeaders
-		}
+		// Save the input row columns and the parquet schema in the
+		// cpipes_execution_status table. The original headers are saved when this
+		// node made the columns unique, as before 2026-12-13: when the sharding
+		// start made declared columns unique, they are in the main input already
+		// (InputSourceSpec.OriginalInputColumns), and are not saved again here.
+		//
+		// From here on StartComputePipes reads mainInput.InputColumns, as the
+		// channels below do; no goroutine writes them once the schema is handed
+		// over, so the read of the node's later files shares them safely, and
+		// the casts it was given were built from them.
+		//
 
 		if cpCtx.NodeId == 0 {
 			if cpCtx.CpConfig.ClusterConfig.IsDebugMode {
@@ -355,24 +355,17 @@ func (cpCtx *ComputePipesContext) StartComputePipes(dbpool *pgxpool.Pool,
 				tableName)
 			goto gotError
 		}
-		outChannel = channelRegistry.ComputeChannels[cpCtx.CpConfig.OutputTables[i].ChannelSpecName]
-		if outChannel == nil {
-			cpErr = fmt.Errorf("error: invalid Compute Pipes configuration: channel_spec_name '%s' not found for Output table %s",
-				cpCtx.CpConfig.OutputTables[i].ChannelSpecName,
-				tableName)
+		outChannel, err = channelRegistry.outputTableChannel(cpCtx.CpConfig.OutputTables[i])
+		if err != nil {
+			cpErr = fmt.Errorf("error: invalid Compute Pipes configuration: %v for Output table %s", err, tableName)
 			goto gotError
 		}
-		channelRegistry.OutputTableChannels = append(channelRegistry.OutputTableChannels, cpCtx.CpConfig.OutputTables[i].ChannelSpecName)
+		channelRegistry.OutputTableChannels = append(channelRegistry.OutputTableChannels, outChannel.Name)
 		if cpCtx.CpConfig.ClusterConfig.IsDebugMode {
 			log.Println("*** Channel for Output Table", tableIdentifier, "is:", outChannel.Name)
 		}
-		// The DAG edge this writer is: from the channel named by
-		// channel_spec_name to the output table, named by its key rather than
-		// by tableIdentifier — the table name is env-var substituted and is not
-		// unique across the output_tables entries of a config.
-		wt = NewWriteTableSource(outChannel.Channel, tableIdentifier, outChannel.Config.Columns,
-			cpCtx.CpConfig.OutputTables[i].ChannelSpecName, cpCtx.CpConfig.OutputTables[i].Key,
-			cpCtx.CpConfig.OutputTables[i].ChannelSpecName, cpCtx.Done, cpCtx.ErrCh)
+		wt = channelRegistry.newOutputTableWriter(outChannel, tableIdentifier,
+			cpCtx.CpConfig.OutputTables[i], cpCtx.Done, cpCtx.ErrCh)
 		table = make(chan ComputePipesResult, 1)
 		cpCtx.ChResults.Copy2DbResultCh <- table
 		go wt.WriteTable(dbpool, cpCtx.Done, table)

@@ -41,7 +41,12 @@ type TestDefinition struct {
 	CompareEngines bool `json:"compare_engines,omitzero"`
 	// Expect turns a run ending in an error into the expected outcome.
 	// Top level only.
-	Expect         *Expectation   `json:"expect,omitempty"`
+	Expect *Expectation `json:"expect,omitempty"`
+	// ReferenceDb names the reference database this test reads, a file relative
+	// to the test definition's directory, in place of the one JETS_REFERENCE_DB
+	// names (or the image's): a test of a rule set reading a reference table
+	// supplies its own rows, or a file whose tables are empty. Top level only.
+	ReferenceDb    string         `json:"reference_db,omitempty"`
 	JetrulesConfig JetrulesConfig `json:"jetrules_config"`
 	InputSessions  []InputSession `json:"input_sessions"`
 	// ExpectedTriples and ExcludedTriples apply to every input session;
@@ -71,9 +76,7 @@ const LegacyModeFixed = "fixed"
 
 // LegacyRetractionDeleted names the deletion of the LEGACY retraction mode, in the
 // message a request for it fails with: a legacy switch set true in a test or a
-// rules_bench spec, -legacy on the command line, and _0:no_truth_main_on_exist in
-// a rule_config. The C++ engine refuses _0:no_truth_main_on_exist at session start
-// in its own words.
+// rules_bench spec, and -legacy on the command line.
 const LegacyRetractionDeleted = "the LEGACY retraction mode was deleted in October 2026; " +
 	"the C++ engine has one retraction behaviour, the one the mode called fixed"
 
