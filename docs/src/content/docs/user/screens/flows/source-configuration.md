@@ -52,7 +52,7 @@ It lists, and deletes once you confirm:
   until the deletion has run, as with *Delete* on Home's [Session Registry](/docs/user/screens/home/)
   tab;
 - **its configuration**: the source configuration, its mappings, the process inputs reading its
-  staging table, every pipeline configuration reading one of those process inputs (main, merged or
+  staging table, every pipeline entry reading one of those process inputs (main, merged or
   injected), and the file keys staged for it;
 - **its staging table**, which is dropped.
 
@@ -140,6 +140,11 @@ Three pages of text, each optional:
 | Domain keys | **Domain Key(s) (json)**: the columns that make the key of a record, so the lines of one member are grouped in one rule session. Leave it empty when the lines need no grouping. |
 | Code value mapping | **Code Values Mapping (csv or json)**: the client's own codes, mapped to canonical codes. |
 | Schema provider | **Schema Provider JSON**: the schema of a file that carries none, for the formats that use one. |
+
+The source configuration's schema provider is the highest of the levels a run's settings come from,
+above the workspace's, the client's and the vendor's global configuration, the pipeline configuration
+and the schema event. See [Global configuration settings](/docs/user/concepts/global-configuration/)
+for the levels and every place a schema provider can be written.
 
 ## The feed profile
 

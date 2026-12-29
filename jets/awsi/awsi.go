@@ -22,14 +22,12 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws/ratelimit"
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/config"
-	"github.com/aws/aws-sdk-go-v2/feature/s3/manager"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
 	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3Types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/aws-sdk-go-v2/service/secretsmanager"
 	"github.com/aws/aws-sdk-go-v2/service/sfn"
-	"github.com/prozz/aws-embedded-metrics-golang/emf"
 )
 
 // This module provides aws integration for JetStore
@@ -56,6 +54,41 @@ func JetStoreStagePrefix() string {
 	return jetsS3StagePrefix
 }
 
+// RunManifestPrefixVariable names the S3 area a completed run's manifest is
+// written under, a sibling of the stage prefix rather than a folder of it.
+const RunManifestPrefixVariable = "JETS_s3_RUN_MANIFEST_PREFIX"
+
+// JetStoreRunManifestPrefix is where a run manifest is written:
+// <prefix>/process_name=<p>/session_id=<s>/run_manifest.json. It is read at
+// each call, from JETS_s3_RUN_MANIFEST_PREFIX or, unset, derived as
+// RunManifestPrefix says, so a process the stack does not give the variable
+// writes to the same place as one it does.
+func JetStoreRunManifestPrefix() string {
+	return RunManifestPrefix(os.Getenv(RunManifestPrefixVariable), jetsS3InputPrefix, jetsS3StagePrefix)
+}
+
+// RunManifestPrefix resolves the run manifest's prefix: explicit, without a
+// trailing "/", when it is set; otherwise the input prefix with "/input"
+// replaced by "/run_manifests", as the stack derives the stage prefix from it
+// ("/stage"). It is not under the stage prefix on purpose: the stage holds a
+// run's working data, which a deployment may expire with a lifecycle rule, and
+// the manifest is a published document read outside JetStore.
+//
+// An input prefix with no "/input" in it derives nothing, and the derivation
+// would then be the input prefix itself, where a manifest would be taken for an
+// input file; the stage prefix is used instead, which is where the manifest was
+// written before it had a prefix of its own. A stack refuses that case at
+// synth, so only a process run outside one meets it.
+func RunManifestPrefix(explicit, inputPrefix, stagePrefix string) string {
+	if p := strings.TrimSuffix(explicit, "/"); p != "" {
+		return p
+	}
+	if derived := strings.Replace(inputPrefix, "/input", "/run_manifests", 1); derived != inputPrefix {
+		return derived
+	}
+	return stagePrefix
+}
+
 func JetStoreSchemaEventsPrefix() string {
 	return jetsS3SchemaEventsPrefix
 }
@@ -70,14 +103,6 @@ func JetStoreBucket() string {
 
 func JetStoreRegion() string {
 	return jetstoreOwnRegion
-}
-
-func LogMetric(metricName string, dimentions *map[string]string, count int) {
-	m := emf.New().Namespace("JetStore/Pipeline").Metric(metricName, count)
-	for k, v := range *dimentions {
-		m.Dimension(k, v)
-	}
-	m.Log()
 }
 
 func GetPrivateIp() (string, error) {
@@ -573,14 +598,14 @@ func DownloadFromS3v2(downloader *transfermanager.Client, bucket, objKey string,
 // in bytes.
 //
 // The w io.WriterAt can be satisfied by an os.File to do multipart concurrent
-// downloads, or in memory []byte wrapper using aws.WriteAtBuffer. In case you download
+// downloads, or in memory []byte wrapper using WriteAtBuffer. In case you download
 // files into memory do not forget to pre-allocate memory to avoid additional allocations
 // and GC runs.
 //
 // Example:
 //
 //	// pre-allocate in memory buffer, where n is the expected object size
-//	w := manager.NewWriteAtBuffer(make([]byte, 0, n))
+//	w := awsi.NewWriteAtBuffer(make([]byte, 0, n))
 //	// read the body from w.Bytes(), which grows to what was downloaded:
 //	// the buffer passed in is not the body when the object is larger than n
 func DownloadFromS3WithRetry(downloader *transfermanager.Client, bucket, objKey string, byteRange *string, w io.WriterAt) (int64, error) {
@@ -758,8 +783,8 @@ func DownloadBufFromS3(objKey string) ([]byte, error) {
 	return downloadWithRetry(func() ([]byte, error) {
 		// pre-allocate in memory buffer, where n is the object size
 		buf := make([]byte, 2048)
-		// wrap with aws.WriteAtBuffer
-		w := manager.NewWriteAtBuffer(buf)
+		// wrap with WriteAtBuffer
+		w := NewWriteAtBuffer(buf)
 		_, err := downloader.DownloadObject(context.TODO(), &transfermanager.DownloadObjectInput{
 			Bucket:   &jetstoreOwnBucket,
 			Key:      &objKey,

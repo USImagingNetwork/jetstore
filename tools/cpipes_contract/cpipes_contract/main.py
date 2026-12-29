@@ -80,7 +80,8 @@ def main(argv: list[str] | None = None) -> int:
         "--corpus",
         type=Path,
         required=True,
-        help="root holding workspaces/; only workspaces/*/pipes_config/** is counted",
+        help="root holding workspaces/; only workspaces/*/pipes_config/** is counted, "
+        "and with CPIPES_CONTRACT_ALIASES set only the workspaces it maps",
     )
     corpus_cmd.add_argument(
         "--apply",
@@ -376,8 +377,8 @@ def main(argv: list[str] | None = None) -> int:
 
     validate_cmd = sub.add_parser(
         "validate",
-        help="validate the live corpus against the emitted schema with the Go "
-        "validator (santhosh-tekuri/jsonschema/v6) - the corpus gate",
+        help="validate the live corpus, the files `corpus` counts, against the emitted "
+        "schema with the Go validator (santhosh-tekuri/jsonschema/v6) - the corpus gate",
     )
     validate_cmd.add_argument(
         "--code", type=Path, required=True, help="the JetStore repo root"
@@ -657,12 +658,18 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "validate":
         import subprocess
 
+        # The gate validates the files `corpus` counts, computed once, here
+        # (`config_files`), and handed over on standard input: it does not walk the
+        # workspaces by a rule of its own.
+        listing = corpus_mod.gate_listing(args.code / args.corpus, args.code)
         proc = subprocess.run(
             [
                 "go", "run", "./tools/cpipes_contract/validate",
-                "-schema", str(args.schema), "-corpus", str(args.corpus),
+                "-schema", str(args.schema), "-files", "-",
             ],
             cwd=args.code,
+            input=listing,
+            text=True,
         )
         return proc.returncode
 
@@ -799,6 +806,25 @@ def _stamp(args, matrix: Matrix) -> int:
     return 1 if mismatched else 0
 
 
+def _lapsing_rows(moves, prose_moves) -> int:
+    """How many reviewed rows the carries change in a stamped column, each counted
+    once. A carried `evidence_ref` is stamped, and so is a carried reference in
+    `description`; one in `notes` is not (`_UNSTAMPED` in `matrix_schema.py`).
+    `types.csv` carries no stamp at all."""
+    from .matrix_schema import _UNSTAMPED, Review, TypeRow
+
+    def reviewed(row) -> bool:
+        return not isinstance(row, TypeRow) and row.review is Review.REVIEWED
+
+    rows = {id(m.row) for m in moves if m.new is not None and reviewed(m.row)}
+    rows |= {
+        id(m.row)
+        for m in prose_moves
+        if m.new is not None and m.column not in _UNSTAMPED and reviewed(m.row)
+    }
+    return len(rows)
+
+
 def _relocate(args, matrix: Matrix) -> int:
     """Report, and under --apply write, the citations whose lines moved. Exits
     non-zero while any rejected citation is left that could not be carried, and
@@ -824,17 +850,23 @@ def _relocate(args, matrix: Matrix) -> int:
         print(f"STUCK {m.where} {m.column}: {m.old}: {m.reason}", file=sys.stderr)
     for m in unverified:
         print(f"  unverified {m.where}: {m.old}: {m.reason}")
-    lapsed = sum(1 for m in carried if m.reviewed)
+    on_reviewed = sum(1 for m in carried if m.reviewed)
+    lapsed = _lapsing_rows(carried, prose_carried)
     print(
         f"{len(carried)} citation(s) carried ({len(misplaced)} that --code accepts "
         f"on a line they were not written for), {len(stuck)} left for a reader; "
-        f"{lapsed} of the carried are on reviewed rows"
+        f"{on_reviewed} of the carried are on reviewed rows"
         + (f"; {len(unverified)} accepted citation(s) whose history could not be followed"
            if args.all else "")
     )
     print(
         f"{len(prose_carried)} line reference(s) in notes or description carried, "
-        f"{len(prose_stuck)} left for a reader; prose is outside the review stamp"
+        f"{len(prose_stuck)} left for a reader; a reference in description is "
+        "inside the review stamp and one in notes is not"
+    )
+    print(
+        f"{lapsed} reviewed row(s) change in a stamped column "
+        "(evidence_ref or description)"
     )
     if args.apply and (carried or prose_carried):
         relocate_mod.apply(moves)

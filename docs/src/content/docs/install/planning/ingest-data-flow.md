@@ -43,7 +43,7 @@ package `cdk/jetstore_one/lambdas/register_keys/registerkey`, and it hands each 
         ▼
   StartPipelinesForInputRegistryV2
         │  process_input rows matching the registry row
-        │  pipeline configs using those process inputs
+        │  pipeline entries using those process inputs
         │  INSERT jetsapi.pipeline_execution_status, status='submitted'
         ▼
   InsertRows post-processing hook
@@ -128,7 +128,9 @@ later, inside `RegisterFileKeys`, so a hook that matches on any of the three mus
 the S3 event names when the bucket is versioned, and reads it as one `SchemaProviderSpec` or a list
 of them. `RegisterSchemaEvent` (`jets/datatable/pipeline_execution.go`) sends a
 `pipeline_coordinator_map` event to its own path; any other becomes one row with `year`, `month` and
-`day` from its `file_date`, the event itself as `schema_provider_json`, and `request_id` from the event or its `${REQUEST_ID}` env entry. The action
+`day` from its `file_date`, the event itself as `schema_provider_json` (one of the levels a run's
+settings come from, below the process and source configurations and above the global configuration;
+see [Global configuration settings](/docs/user/concepts/global-configuration/)), and `request_id` from the event or its `${REQUEST_ID}` env entry. The action
 is marked `IsSchemaEvent`. **An event with no `file_date`, or one that does not parse, takes the date
 its `file_key` carries** as `year=`, `month=` and `day=` components (`utils.FileKeyDate`; month and day
 default to 1), and 1970-01-01 only when the key carries no valid date either; a `file_date` that does
@@ -140,7 +142,7 @@ where a file-key row that registers nothing is not.
 event and starts its `post_map_event` once **every run the steps started has finished**: the runs
 whose main input's `schema_provider_json` carries the map's `request_id`
 (`startPostMapWhenDone`, `jets/datatable/pipeline_coordinator.go`). A step starts one run per
-automated pipeline configuration on each of its source's domain keys, so two runs, or none; the map
+automated pipeline entry on each of its source's domain keys, so two runs, or none; the map
 waits for all of them, and a map whose steps start no run starts its post map event when its
 registration ends. The map row is `registering` until its last step is registered, then
 `in_progress`, with `nbr_tasks` the number of runs started, then `completed` when its post map event
@@ -289,13 +291,14 @@ still a success, because a request of many keys skips some by design. The reason
 | `part_file` | is a part of a multi-part source; its sentinel registers the folder | no |
 | `sentinel_name_mismatch` | is not the sentinel `JETS_SENTINEL_FILE_NAME` names | no |
 | `missing_column` | lacks a `file_key_staging` column | no |
+| `no_client` | names no client: its file key has no `client=` component, or an empty one (since 2026-12-13; it was `no_source_config` before) | yes |
 | `no_source_config` | has no `source_config` for its client, org and object type | yes |
 | `excluded_file_key` | has a name its `source_config`'s `exclude_file_names_json` excludes | yes |
 | `no_domain_keys` | has a `source_config` with no domain key to register | yes |
 
 **10 — Which pipelines are ready.** `StartPipelinesForInputRegistryV2` finds `process_input` rows
 matching the registry row on client, org, object_type, table_name and source_type, then the pipeline
-configs that use them. A config with `merged_process_input_keys` needs the *other* inputs too: the
+entries that use them. An entry with `merged_process_input_keys` needs the *other* inputs too: the
 latest `input_registry` row for each is looked up **within the same source period**, and the pipeline
 is only queued when all are present. This is the third point where a file is accepted and nothing runs — a merge pipeline waits,
 silently, for its other inputs.

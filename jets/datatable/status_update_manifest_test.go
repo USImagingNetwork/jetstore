@@ -36,11 +36,13 @@ import (
 // and the list is the honest statement of how much of the function is exercised.
 var manifestRunTables = []string{
 	"pipeline_execution_status",
+	"reported_event",
 	"pipeline_execution_details",
 	"pipeline_execution_channel_details",
 	"cpipes_execution_status",
 	"cpipes_execution_status_details",
 	"input_registry",
+	"compute_pipes_shard_registry",
 	"process_config",
 	"session_registry",
 	"source_period",

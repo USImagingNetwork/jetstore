@@ -239,7 +239,8 @@ describe("loading", () => {
     // whose third row runs them.
     const { store: ok } = storeFor(
       workspace("homeFiltersUF", homeFiltersFlow, homeFiltersActions),
-      registryWith(["updateHomeFilters", "fetchStageToClipboard", "copySchemaEvent"]),
+      // And Resubmit's since 2026-12-20 (`pipelineResubmit.ts`).
+      registryWith(["updateHomeFilters", "fetchStageToClipboard", "copySchemaEvent", "resubmitPipeline"]),
     );
     await expect(ok.load("homeFiltersUF")).resolves.toBeTruthy();
   });
@@ -373,7 +374,7 @@ describe("pipelineConfigUF against the shipping registry", () => {
     expect(
       escapeReferences(loaded.flow, loaded.actions).filter((r) => r.kind === "queries"),
     ).toEqual([
-      { kind: "queries", name: "processInputRdfTypes", at: "/actions/pcAddPipelineConfigUF/steps/6" },
+      { kind: "queries", name: "processInputRdfTypes", at: "/actions/pcAddPipelineConfigUF/steps/5" },
     ]);
   });
 
@@ -971,9 +972,9 @@ describe("escape references", () => {
       { kind: "initializers", name: "seedFromHomeFilters", at: "/formStateInitializer" },
     ]);
     const actions = references.filter((r) => r.kind === "actions");
-    // Four `updateHomeFilters` steps, and since 2026-10-01 the two clipboard
-    // escapes of the table's third row.
-    expect(actions).toHaveLength(6);
+    // Four `updateHomeFilters` steps, since 2026-10-01 the two clipboard
+    // escapes of the table's third row, and since 2026-12-20 Resubmit's.
+    expect(actions).toHaveLength(7);
     expect(actions[0]!.at).toMatch(/^\/actions\/.+\/steps\/\d+$/);
   });
 });

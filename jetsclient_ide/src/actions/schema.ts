@@ -337,7 +337,9 @@ export const ServerActionSchema = z
      * 2026-11-12). Gated by `run_pipelines` in its arm of `DoDataTableAction`,
      * as `resubmit_pipeline` is; takes no `table`, and reads `session_id` (a
      * string or a list) off each row of `data`, as `delete_sessions` does.
-     * Answers `{resubmitted, sessions, no_run, already_pending}`.
+     * Answers `{resubmitted, sessions, no_run, already_pending, remapped}`;
+     * `remapped` lists each run copied with the pipeline configuration that
+     * replaced its own, which no longer exists.
      */
     "resubmit_sessions_as_pending",
   ])
@@ -371,6 +373,19 @@ export const InsertTargetSchema = z
   .enum([
     "client_registry",
     "client_org_registry",
+    /**
+     * The global configuration of a client and of a client organization, the
+     * schema provider every pipeline run of its files starts from
+     * (`jets/compute_pipes/global_config.go`): `clientRegistryUF`'s second step
+     * and its vendor table's *Global Configuration* dialog. Each updates its own
+     * registry row, after the server checks the value
+     * (`normaliseGlobalConfig`, `jets/datatable/global_config.go`), and is gated
+     * by `client_config`. The workspace's, `update/workspace_global_config`, is
+     * posted by the shell's *Global Configuration* dialog, which is no flow, so
+     * it is not here.
+     */
+    "update/client_global_config",
+    "update/org_global_config",
     "pipeline_config",
     "update/pipeline_config",
     "delete/pipeline_config",

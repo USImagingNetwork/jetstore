@@ -31,11 +31,20 @@ import (
 //     channel, latest_session_only off a staged file_key read, the retired Go
 //     rule engine, a distinct operator with no distinct_on (2026-11-27), a
 //     merge channel on a step that may be the sharding step or under a
-//     splitter, a splitter reading grouped rows (2026-11-29), a compression
+//     splitter, a splitter reading grouped rows (2026-11-29), a merge channel
+//     the node cannot read: not csv, or reading a stage the pipeline writes
+//     as parquet (2026-12-13, validateMergeChannelFormats), input_columns
+//     off the main input channel, or naming a column twice or an empty one
+//     (2026-12-13, validateInputColumns), a compression
 //     a channel or schema provider cannot be read or written in (2026-12-03,
 //     validateCompressions), a jets:source_position column asked of a main
 //     input format or encoding that cannot give it (2026-12-03,
-//     validateSourcePosition), and
+//     validateSourcePosition), a filter whose when compares with a literal
+//     that does not parse, such as an unquoted word (2026-12-10,
+//     validateFilterWhenLiterals), a case column whose branches, or two
+//     columns of one transformation or map_reduce phase, write one column with
+//     a count or a distinct_count and with another kind of column (2026-12-20,
+//     validateCaseColumnKinds), and
 //     an output table column whose rdf_type is outside schema.PgTypeNames. Each reads the document and nothing else: not the
 //     env, not a step's when, not the schema event. Both start paths call
 //     ValidatePipeSpecConfig before a step runs and neither succeeds without
@@ -56,6 +65,19 @@ import (
 //     or more, which can never fire because the Lambda stops the node first
 //     (killSwitchMinWarning, which each step's start logs too); a warning
 //     because a run that ends in time is not affected (2026-11-29);
+//   - five of the pipeline configuration traps, as the developer guide's page
+//     of them numbers them (configTrapFindings, 2026-12-20): an unquoted literal
+//     or a static_list of unquoted numbers looked up by IN (trap 1), a select of
+//     $VAR over a step's rows (trap 2), an output channel whose name is empty or
+//     its channel_spec_name (trap 3), a stage read by read_step_id with other
+//     columns than its writer's spec (trap 6), and a bare string under rdf:type
+//     in a rule_config (trap 7). None fires on the 116 configurations of the
+//     six workspaces measured on 2026-12-20;
+//   - two aggregate columns of one list writing one output column with kinds
+//     the start does not refuse, two counts or a sum and a min, which add into
+//     one value (aggregateColumnSharingFindings, 2026-12-20). The start says
+//     nothing of it: a pipeline that runs, runs unchanged. One in the 116
+//     configurations of the six workspaces measured on 2026-12-20;
 //   - every field ComputePipesConfig does not know, which the start ignores: a
 //     misspelt key is a setting that silently does not apply. Each is named
 //     with its JSON Pointer (unknownConfigFields); until 2026-11-14 only the
@@ -150,6 +172,8 @@ func ValidateConfigDocument(content string) []wsvalidate.Finding {
 		}
 	}
 	findings = append(findings, claimSetSummaryDocumentFindings(&cfg)...)
+	findings = append(findings, configTrapFindings(&cfg)...)
+	findings = append(findings, aggregateColumnSharingFindings(&cfg)...)
 	unknown := unknownConfigFields([]byte(content))
 	for _, path := range unknown {
 		findings = append(findings, wsvalidate.Finding{
@@ -197,9 +221,14 @@ var configDocumentChecks = []struct {
 	{"cpipes_config_go_engine", validateNoGoEngine},
 	{"cpipes_config_distinct_on", validateDistinctOn},
 	{"cpipes_config_merge_channel", validateMergeChannelPlacement},
+	{"cpipes_config_merge_channel_format", validateMergeChannelFormats},
+	{"cpipes_config_input_columns", validateInputColumns},
 	{"cpipes_config_splitter_input", validateSplitterInputs},
 	{"cpipes_config_compression", validateCompressions},
 	{"cpipes_config_source_position", validateSourcePosition},
+	{"cpipes_config_sqlite_lookup", validateSqliteLookups},
+	{"cpipes_config_filter_when", validateFilterWhenLiterals},
+	{"cpipes_config_case_column_kind", validateCaseColumnKinds},
 }
 
 // validateConditionalStepsHavePipes is ValidatePipeSpecConfig's first check.

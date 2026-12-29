@@ -245,7 +245,12 @@ describe("the flows' action documents", () => {
     // `wpRepairDomainKeysUF`, on the page that lists the file registrations whose
     // domain keys are not their source configuration's. Neither has a Dart
     // predecessor.
-    expect(names).toHaveLength(61);
+    //
+    // **63 since 2026-12-10**: `clientRegistryUF` gained the global
+    // configuration's two saves, `crSaveClientGlobalConfigUF`, the action of the
+    // new client step, and `crSaveOrgGlobalConfigOk`, the Save of the vendor
+    // table's *Global Configuration* dialog. Neither has a Dart predecessor.
+    expect(names).toHaveLength(63);
     expect(new Set(names).size).toBeLessThan(names.length); // dialogCancel repeats across flows
   });
 
@@ -412,7 +417,7 @@ describe("the flows' action documents", () => {
     // what the Dart says — a `{}` literal, then the conversion that decodes it —
     // which is the start pipeline's finding again, that a lost composition needs no primitive.
     const steps = (pipelineConfig as ActionDocument).actions["pcAddPipelineConfigUF"]!.steps;
-    expect(steps.slice(1, 5).map((s) => (s.do === "set" ? [s.key, Object.keys(s.value)[0]] : s.do))).toEqual([
+    expect(steps.slice(0, 4).map((s) => (s.do === "set" ? [s.key, Object.keys(s.value)[0]] : s.do))).toEqual([
       ["merged_process_input_keys", "literal"],
       ["merged_process_input_keys", "fromKeyList"],
       ["injected_process_input_keys", "literal"],
@@ -455,9 +460,15 @@ describe("the flows' action documents", () => {
     // the `create_client` state it was
     // the action of is gone, and the client is added from an *Add Client* dialog
     // on the `client` table, as a vendor is from the `org` table's.
+    //
+    // **The two global configuration saves since 2026-12-10**: the
+    // `client_config` state's action, and the Save of the `org` table's
+    // `ufOrgGlobalConfig` dialog.
     expect(Object.keys((clientRegistry as ActionDocument).actions).sort()).toEqual([
       "crAddClientOk",
       "crAddVendorOk",
+      "crSaveClientGlobalConfigUF",
+      "crSaveOrgGlobalConfigOk",
       "crSelectClientUF",
       "dialogCancel",
       "purgeClientAction",
@@ -522,7 +533,9 @@ describe("the flows' action documents", () => {
     // `session_id must be string in resubmit_pipeline`.
     const steps = (homeFilters as ActionDocument).actions["resubmitPipeline"]!.steps;
     expect(steps[0]).toEqual({ do: "set", key: "session_id", value: { fromKey: "session_id" } });
-    expect(steps[1]!.do).toBe("post");
+    // An escape since 2026-12-20, which posts what the `post` step posted and
+    // reads the answer it dropped (`pipelineResubmit.ts`).
+    expect(steps[1]).toEqual({ do: "escape", name: "resubmitPipeline" });
   });
 
   it("holds fileMappingUF's one state action plus the three its table and dialog reach", () => {
@@ -665,6 +678,8 @@ describe("the flows' action documents", () => {
     // confirmation is the body of a server preview, which a `post` drops.
     // **Nine the same day**: *Purge Organization*'s `previewOrgPurge`, and
     // **ten**: the source configuration's `previewSourceConfigPurge`.
+    // **Eleven since 2026-12-20**: the Pipeline Status table's *Resubmit*,
+    // `resubmitPipeline`, whose notification is the answer a `post` drops.
     expect([...new Set(escapes)].sort()).toEqual([
       "copySchemaEvent",
       "downloadMapping",
@@ -674,6 +689,7 @@ describe("the flows' action documents", () => {
       "previewOrgPurge",
       "previewSourceConfigPurge",
       "readXlsxSheetOption",
+      "resubmitPipeline",
       "saveSourceConfigForFileType",
       "updateHomeFilters",
     ]);
@@ -715,7 +731,11 @@ describe("the flows' action documents", () => {
     // **23 since 2026-12-03**: both of `loadConfigUF`'s load arms end in a pair
     // of guards on `dk_check_count`, going to the domain key check when it is not
     // `"0"` and closing when it is.
-    expect(guarded).toHaveLength(23);
+    //
+    // **24 since 2026-12-10**: `crSaveClientGlobalConfigUF` posts the client's
+    // global configuration only when it differs from the stored value, so a
+    // user who only reads it, without `client_config`, can go on to the vendors.
+    expect(guarded).toHaveLength(24);
     // And `csvFromKey`. **Two sites in the Dart and three here**, because
     // `loadConfigInternal` is a helper two arms call and the documents have no
     // helper — `wpLoadConfigOkUF` and `wpLoadAllClientConfigUF` each spell it.
@@ -872,6 +892,14 @@ describe("every form-state key is a declared constant's value", () => {
     /** The source configuration's Purge's two, the same day. */
     "sc_purge_expected",
     "sc_purge_preview",
+    /**
+     * **The client's global configuration as stored (2026-12-10)**: a second
+     * binding of the `client` table's hidden `schema_provider_json` column, which
+     * the field does not write, so `crSaveClientGlobalConfigUF` can tell an
+     * edited configuration from the stored one. New with the global
+     * configuration, so no Dart constant declares it.
+     */
+    "client_global_config_read",
   ]);
 
   it("reads the constants file it depends on", () => {

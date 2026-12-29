@@ -111,8 +111,21 @@ ON CONFLICT (role) DO UPDATE SET (details, last_update) = (EXCLUDED.details, DEF
 --	                     calls it, so that account cannot be locked out from inside the database.
 --	                     The admin passes this check as it passes every capability check.
 --	                     Granted to designated_admin only (2026-11-07).
+--	- pipeline_hold:     Put pipeline starts on hold and release them, from the Pipeline starts
+--	                     dialog of the top bar (/pipelineHold, jets/apiserver/api_pipeline_hold.go;
+--	                     the hold itself is jets/pipelinehold). Seeing the hold needs no capability.
+--	                     Granted to designated_admin only (2026-12-11).
+--	- hub_view:          See the fleet screen of a hub: its spokes, their runs, alarms and
+--	                     detections, as the hub's tables hold them (jets/hub/contract). Only a stack
+--	                     deployed as a hub (JETS_HUB_ENABLED) has a fleet to see.
+--	                     Granted to designated_admin only (2026-12-20).
+--	- hub_request:       Propose a runbook run to a spoke from a hub, and read its acknowledgement and
+--	                     released result (jets/hub/contract). The spoke decides: its own runbook
+--	                     capabilities and its own release still apply.
+--	                     Granted to designated_admin only (2026-12-20).
 -- Roles:
---	- designated_admin:  every knowledge_engineer capability, plus delete_session and user_admin.
+--	- designated_admin:  every knowledge_engineer capability, plus delete_session, user_admin,
+--	                     pipeline_hold, hub_view and hub_request.
 --	                     COPIED ROWS, NOT INHERITANCE: there is no role hierarchy, so a capability
 --	                     later granted to knowledge_engineer is not designated_admin's until a row
 --	                     is added for it here too. Keep the two lists in step.
@@ -148,6 +161,9 @@ WITH seeded (role, capability) AS (VALUES
   ('designated_admin', 'runbook_execute'),
   ('designated_admin', 'delete_session'),
   ('designated_admin', 'user_admin'),
+  ('designated_admin', 'pipeline_hold'),
+  ('designated_admin', 'hub_view'),
+  ('designated_admin', 'hub_request'),
   ('system_role', 'run_pipelines')
 ),
 withdrawn AS (
@@ -399,6 +415,12 @@ WHERE sd.reason = 'user'
 
 -- Pre-Defined clients used by the platform
 -- 'Any' is used to kick off the loader pipeline for any object type
+-- After the DELETE the one conflict left is with the unique index on
+-- lower(client): a client of the installation named 'any' or 'jetsa' in
+-- another case. The insert then skips the platform client rather than fail
+-- the script, which would stop a new release's start, and update_db warns of
+-- it (reportPlatformClientsHeldInAnotherCase, jets/update_db). The platform
+-- clients are listed in jets/platformclient (platformclient.Names).
 DELETE FROM jetsapi.client_registry WHERE client IN ('Any', 'JetsA');
 INSERT INTO jetsapi.client_registry (
    client,     details) VALUES
@@ -529,7 +551,7 @@ ON CONFLICT (client, object_type, source_type, table_name, entity_rdf_type, look
 
 -- Table pipeline_config
 DELETE FROM jetsapi."pipeline_config" WHERE "client" IN ('Any', 'JetsA');
-INSERT INTO jetsapi."pipeline_config" (process_name,client,process_config_key,main_process_input_key,merged_process_input_keys,injected_process_input_keys,main_object_type,main_source_type,source_period_type,automated,max_rete_sessions_saved,rule_config_json,description,user_email) VALUES
+INSERT INTO jetsapi."pipeline_config" (process_name,client,process_config_key,main_process_input_key,merged_process_input_keys,injected_process_input_keys,main_object_type,main_source_type,source_period_type,automated,rule_config_json,description,user_email) VALUES
   ('Jets_Loader',    -- process_name
    'Any',            -- client
    (SELECT key FROM jetsapi."process_config" WHERE process_name = 'Jets_Loader'),
@@ -540,7 +562,6 @@ INSERT INTO jetsapi."pipeline_config" (process_name,client,process_config_key,ma
    'file',          -- main_source_type
    'month_period',  -- source_period_type
    1,               -- automated
-   0,               -- max_rete_sessions_saved
    '[]',            -- rule_config_json
    'Pipeline to load files to staging table', -- description
    'system'),                                 -- user_email
@@ -554,7 +575,6 @@ INSERT INTO jetsapi."pipeline_config" (process_name,client,process_config_key,ma
    'file',                         -- main_source_type
    'month_period',                 -- source_period_type
    1,                              -- automated
-   0,                              -- max_rete_sessions_saved
    '[]',                           -- rule_config_json
    'Pipeline to embed input parts, returns embedded data vector as json array', -- description
    'system')                       -- user_email

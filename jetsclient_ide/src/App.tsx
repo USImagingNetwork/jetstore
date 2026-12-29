@@ -25,6 +25,10 @@ import { IncidentScreen } from "./incidents/IncidentScreen";
 import { IncidentsScreen } from "./incidents/IncidentsScreen";
 import { SessionIncidentsScreen } from "./incidents/SessionIncidentsScreen";
 import { DetectionScreen } from "./detection/DetectionScreen";
+import { HUB_VIEW } from "./fleet/api";
+import { FleetScreen } from "./fleet/FleetScreen";
+import { HUB_REQUEST } from "./hubrequests/api";
+import { HubRequestsScreen } from "./hubrequests/HubRequestsScreen";
 import { ProposalScreen } from "./proposals/ProposalScreen";
 import { ProposalsScreen } from "./proposals/ProposalsScreen";
 import { RUNBOOK_EXECUTE } from "./runbooks/api";
@@ -42,6 +46,7 @@ import { INFER_SERVER_ADMIN } from "./screens/inferServer";
 import { ProcessErrors } from "./screens/ProcessErrors";
 import { RuleConfig } from "./screens/RuleConfig";
 import { USER_ADMIN, UserAdmin } from "./screens/UserAdmin";
+import { CLIENT_CONFIG, WorkspaceGlobalConfig } from "./screens/WorkspaceGlobalConfig";
 import { WorkspaceIde, WORKSPACE_IDE } from "./screens/WorkspaceIde";
 import { WorkspaceRegistry } from "./screens/WorkspaceRegistry";
 import { AppShell, type FlowMenuItem, type NavEntry } from "./shell/AppShell";
@@ -115,6 +120,11 @@ export const NAV: NavEntry[] = [
   // three routes below are this file's whole knowledge of them; the screens are
   // in `runbooks/`, and `/runbook` refuses every action without the capability.
   { to: "/runbooks", label: "Runbooks", capability: RUNBOOK_EXECUTE },
+  // The hub's fleet screen, in `fleet/`. Absent unless this stack is a hub
+  // (`hubOnly`), and then gated on `hub_view` like any other entry.
+  { to: "/fleet", label: "Fleet", capability: HUB_VIEW, hubOnly: true },
+  // The hub's requests to its spokes, in `hubrequests/`, on the same terms.
+  { to: "/hubRequests", label: "Hub requests", capability: HUB_REQUEST, hubOnly: true },
   /*
     The Flutter menu entry for `/queryTool` sits in
     `workspaceRegistryMenuEntries` and declares no capability of its own
@@ -177,8 +187,15 @@ export const NAV: NavEntry[] = [
  * admin passes and a role can hold, so the entry is enabled for exactly the users
  * the server lets through, and shown disabled to everyone else rather than
  * offering a screen whose every write would be refused.
+ *
+ * ***Global Configuration* is first, and is the one entry that is not a page**
+ * (2026-12-10): it opens the workspace's global configuration in a dialog over
+ * the current screen (`screens/WorkspaceGlobalConfig.tsx`). It declares
+ * `client_config`, which its one write requires server-side, as *User
+ * Administration* declares `user_admin`.
  */
 export const FLOW_MENU: FlowMenuItem[] = [
+  { dialog: WorkspaceGlobalConfig, label: "Global Configuration", capability: CLIENT_CONFIG },
   { to: "/flow/clientRegistryUF", label: "Clients & Vendors" },
   { to: "/flow/sourceConfigUF", label: "Source Configuration" },
   { to: "/flow/fileMappingUF", label: "Source Mapping" },
@@ -305,6 +322,10 @@ export default function App() {
           <Route path="incidents/:incidentId" element={<IncidentScreen api={api} />} />
           <Route path="incidents/session/:session_id" element={<SessionIncidentsScreen api={api} />} />
           <Route path="detection" element={<DetectionScreen api={api} />} />
+          {/* The hub's fleet. Off a hub it answers as `NotFound` does. */}
+          <Route path="fleet" element={<FleetScreen api={api} />} />
+          {/* The hub's requests to its spokes. Off a hub it answers as `NotFound` does. */}
+          <Route path="hubRequests" element={<HubRequestsScreen api={api} />} />
           {/*
             Workspace runbooks. Two routes for the
             list, as the Workspace IDE has: the bare one picks a workspace, the

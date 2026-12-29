@@ -9,7 +9,7 @@
  *    jets/apiserver/server.go mints one on each request, so a client that does not
  *    read `token` out of each response body will eventually present a stale one.
  *    Sessions therefore last as long as the user keeps working, and stop lasting
- *    the moment they stop.
+ *    the moment they stop. **Except a background request**, below.
  *  - A 401 means the session is over; there is no refresh endpoint to fall back to.
  *    **A 403 means the session is fine and the answer is no**, which is a different
  *    thing and used to be the same one — see below.
@@ -18,6 +18,22 @@
  * outlive the tab and widen the blast radius of any script injection, and the
  * refresh-per-response behaviour above means a reload costs one login rather than a
  * lost day's work.
+ *
+ * ## A request on a timer does not extend the session
+ *
+ * The top bar's pipeline hold status is read every 30 seconds on every screen, and
+ * the Detection and Run screens re-read while something runs. Each reply carried a
+ * fresh token, so a tab left open was never signed out. **A background request now
+ * sends `X-Jets-Background`** (`RequestOptions.background`), and the server checks its
+ * token and mints none (`authh`, `BackgroundRequestHeader`). The session ends
+ * `API_TOKEN_EXPIRATION_MIN` after the last request the user made, and the next
+ * poll's 401 sends the shell to sign-in.
+ *
+ * **What kept a long mapping alive is kept, from the user's activity.** A mapping can
+ * take longer than the expiry without a request, and losing it to a sign-in is what
+ * the Flutter UI's refresh was for: its mapping form refreshed the token on an edit
+ * once the token was 10 minutes old. `refreshIfAged` does the same for a key press or
+ * a click anywhere in the app (`shell/useActivityRefresh.ts`).
  *
  * ## ~~A 401 means the session is over.~~ It did not, until 2026-08-25
  *
@@ -142,6 +158,19 @@ export interface User {
   customButtons: CustomButton[];
   devMode: boolean;
   /**
+   * Whether this stack is a hub (`JETS_HUB_ENABLED`), from the login response's
+   * `hub` (`jets/apiserver/hub_login.go`). False everywhere else, and when the
+   * server predates the key. The fleet screen and its entry exist only on a hub
+   * (`fleet/`).
+   */
+  hub: boolean;
+  /**
+   * A hub's `JETS_HUB_SILENT_AFTER_MIN`, the minutes without a batch after which
+   * a spoke is silent; `null` when the response does not carry a positive one,
+   * and the fleet screen then takes the default and says so.
+   */
+  hubSilentAfterMin: number | null;
+  /**
    * The git identity, for the git profile screen.
    *
    * It lives on the user rather than on the screen because that is where the
@@ -163,6 +192,8 @@ interface LoginResponse {
   dev_mode?: string;
   jetstore_version?: string;
   jetstore_git_sha?: string;
+  hub?: boolean;
+  hub_silent_after_min?: number;
   /** Served as written by the operator; parsed by `parseCustomButtons`. */
   custom_buttons?: unknown;
   /**
@@ -192,10 +223,85 @@ interface LoginResponse {
   };
 }
 
+/** The pipeline hold's endpoint (`ApiClient.pipelineHoldStatus`, `setPipelineHold`). */
+export const PIPELINE_HOLD_ENDPOINT = "/pipelineHold";
+
+/**
+ * The header a background request carries (`jets/apiserver/server.go`,
+ * `BackgroundRequestHeader`): the server answers it with no refreshed token.
+ */
+export const BACKGROUND_REQUEST_HEADER = "X-Jets-Background";
+
+/**
+ * How old the token is before a key press or a click refreshes it
+ * (`ApiClient.refreshIfAged`): the Flutter UI's 10 minutes. Well inside the
+ * shortest expiry the server takes, so an active user is never signed out.
+ */
+export const TOKEN_REFRESH_AGE_MS = 10 * 60_000;
+
+/** How a request is sent. */
+export interface RequestOptions {
+  /**
+   * A request sent on a timer, not for something the user did. It does not
+   * extend the session.
+   */
+  background?: boolean;
+}
+
+/**
+ * The pipeline hold, as `/pipelineHold` answers both of its actions. While it is
+ * on, no pipeline starts: a start request waits as `pending`, and starts when
+ * the hold is released.
+ */
+export interface PipelineHoldStatus {
+  /** False when the deployment has no hold configured (a workstation, say). */
+  available: boolean;
+  held: boolean;
+  /** Who set the hold; empty when it is not held. */
+  heldBy: string;
+  /** When the hold was set, RFC 3339; empty when it is not held. */
+  since: string;
+  reason: string;
+  /** The start requests waiting for the hold to be released. */
+  pendingCount: number;
+  /** Whether this user may change it: the `pipeline_hold` capability, which the admin passes. */
+  canChange: boolean;
+}
+
+export interface PipelineHoldChange {
+  held: boolean;
+  reason: string;
+  /** Only when releasing: start the pending tasks now. */
+  startPending: boolean;
+}
+
+/**
+ * Reads the server's answer, defensively: a field it does not send reads as its
+ * empty value, so an answer with no `available` at all is a deployment with no
+ * hold rather than a crash in the top bar.
+ */
+function pipelineHoldStatusOf(body: unknown): PipelineHoldStatus {
+  const record = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : {};
+  const text = (key: string) => (typeof record[key] === "string" ? (record[key] as string) : "");
+  const pending = record["pending_count"];
+  return {
+    available: record["available"] === true,
+    held: record["held"] === true,
+    heldBy: text("held_by"),
+    since: text("since"),
+    reason: text("reason"),
+    pendingCount: typeof pending === "number" && Number.isFinite(pending) ? pending : 0,
+    canChange: record["can_change"] === true,
+  };
+}
+
 type Listener = (user: User | null) => void;
 
 export class ApiClient {
   private token: string | null = null;
+  /** When the token in hand was issued to this client, by `Date.now()`. */
+  private tokenAt = 0;
+  private refreshing: Promise<void> | null = null;
   private user: User | null = null;
   private listeners = new Set<Listener>();
 
@@ -278,7 +384,7 @@ export class ApiClient {
     if (!body.token) {
       throw new ApiError("Sign in succeeded but returned no token.", res.status);
     }
-    this.token = body.token;
+    this.setToken(body.token);
     this.user = {
       name: body.name ?? "",
       email: body.user_email ?? email,
@@ -288,6 +394,11 @@ export class ApiClient {
       jetstoreGitSha: body.jetstore_git_sha ?? "",
       customButtons: parseCustomButtons(body.custom_buttons),
       devMode: body.dev_mode === "true",
+      hub: body.hub === true,
+      hubSilentAfterMin:
+        typeof body.hub_silent_after_min === "number" && body.hub_silent_after_min > 0
+          ? body.hub_silent_after_min
+          : null,
       gitProfile: {
         gitName: body.gitProfile?.git_name ?? "",
         gitEmail: body.gitProfile?.git_email ?? "",
@@ -317,6 +428,7 @@ export class ApiClient {
 
   logout(): void {
     this.token = null;
+    this.tokenAt = 0;
     this.user = null;
     this.emit();
   }
@@ -349,8 +461,9 @@ export class ApiClient {
    */
   async agentic<T = Record<string, unknown>>(
     payload: Record<string, unknown>,
+    options: RequestOptions = {},
   ): Promise<T> {
-    return this.post<T>("/agentic", payload);
+    return this.post<T>("/agentic", payload, options);
   }
 
   /**
@@ -373,8 +486,9 @@ export class ApiClient {
   async endpoint<T = Record<string, unknown>>(
     path: string,
     payload: Record<string, unknown>,
+    options: RequestOptions = {},
   ): Promise<T> {
-    return this.post<T>(path, payload);
+    return this.post<T>(path, payload, options);
   }
 
   /**
@@ -389,14 +503,78 @@ export class ApiClient {
     await this.post("/docsSession", {});
   }
 
-  private async post<T>(path: string, payload: Record<string, unknown>): Promise<T> {
+  /**
+   * POST `{"action": "status"}` to /pipelineHold: whether pipeline starts are
+   * held, by whom, since when, and how many start requests wait as `pending`.
+   * Any signed-in user may ask. Read by the top bar's indicator
+   * (`shell/pipelineHold.tsx`), every 30 seconds, so as a background request.
+   */
+  async pipelineHoldStatus(options: RequestOptions = {}): Promise<PipelineHoldStatus> {
+    return pipelineHoldStatusOf(
+      await this.post(PIPELINE_HOLD_ENDPOINT, { action: "status" }, options),
+    );
+  }
+
+  /**
+   * Refresh the token when it is more than `TOKEN_REFRESH_AGE_MS` old, by the
+   * server's `refresh_token` action; called on the user's key presses and clicks
+   * (`shell/useActivityRefresh.ts`). Does nothing when signed out, when the token
+   * is younger, or while a refresh is on its way. Never throws: a dead token
+   * signs the shell out as any 401 does, and any other failure is left to the
+   * user's next request.
+   */
+  refreshIfAged(): Promise<void> {
+    if (this.token === null) return Promise.resolve();
+    if (this.refreshing !== null) return this.refreshing;
+    if (Date.now() - this.tokenAt < TOKEN_REFRESH_AGE_MS) return Promise.resolve();
+    this.refreshing = this.post("/dataTable", { action: "refresh_token" })
+      .then(
+        () => undefined,
+        () => undefined,
+      )
+      .finally(() => {
+        this.refreshing = null;
+      });
+    return this.refreshing;
+  }
+
+  private setToken(token: string): void {
+    this.token = token;
+    this.tokenAt = Date.now();
+  }
+
+  /**
+   * POST `{"action": "set", ...}` to /pipelineHold, and return the status after
+   * the change. The server requires the `pipeline_hold` capability and answers
+   * 403 without it, which throws `PermissionDeniedError` as every refusal does.
+   * `startPending` means something only when `held` is false: the server then
+   * starts the pending tasks now rather than at its next periodic check.
+   */
+  async setPipelineHold(change: PipelineHoldChange): Promise<PipelineHoldStatus> {
+    return pipelineHoldStatusOf(
+      await this.post(PIPELINE_HOLD_ENDPOINT, {
+        action: "set",
+        held: change.held,
+        reason: change.reason,
+        start_pending: change.startPending,
+      }),
+    );
+  }
+
+  private async post<T>(
+    path: string,
+    payload: Record<string, unknown>,
+    options: RequestOptions = {},
+  ): Promise<T> {
     if (!this.token) throw new SessionExpiredError();
+    const headers: Record<string, string> = {
+      "Content-Type": "application/json",
+      Authorization: `Bearer ${this.token}`,
+    };
+    if (options.background === true) headers[BACKGROUND_REQUEST_HEADER] = "true";
     const res = await this.fetchImpl(`${this.baseUrl}${path}`, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${this.token}`,
-      },
+      headers,
       body: JSON.stringify(payload),
     });
 
@@ -410,7 +588,7 @@ export class ApiClient {
     // remove it: the rest of the app has no business holding a credential, and
     // this body is rendered in places a user can read and copy.
     const refreshed = this.takeToken(body);
-    if (refreshed) this.token = refreshed;
+    if (refreshed) this.setToken(refreshed);
 
     // Before the generic branch, because a refusal is not a rejection: the session
     // survives it and the caller is meant to be able to tell. `PermissionDeniedError`

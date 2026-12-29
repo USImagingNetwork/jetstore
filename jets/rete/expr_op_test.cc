@@ -1,7 +1,9 @@
 #include <cmath>
 #include <cstddef>
 #include <limits>
+#include <iomanip>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <memory>
 #include <vector>
@@ -501,6 +503,61 @@ TEST_F(ExprOpTest, AgeVisistorTest2) {
   auto res = boost::apply_visitor(op, rdf::RdfAstType(lhs), rdf::RdfAstType(rhs));
   EXPECT_EQ(res, rdf::RdfAstType(rdf::LInt32(19)));
 }
+
+// age_as_of compares the month and day (2026-12-20), so the age goes up on the birthday
+// itself whether or not either year is a leap year, and someone born on 29 February is a
+// year older on 1 March in a year with no 29 February, as PostgreSQL's age() gives.
+// Until then it compared the day of the year, and the rows marked "was" were a day off.
+TEST_F(ExprOpTest, AgeAsOfComparesTheMonthAndDay) {
+  AgeAsOfVisitor op(this->rete_session.get(), nullptr);
+  struct Row { int by, bm, bd, ay, am, ad, age; char const* why; };
+  Row rows[] = {
+    // the birthday, the day before and the day after, no leap year between the two
+    {1960,  6, 15, 2025,  6, 15, 65, "the birthday"},
+    {1960,  6, 15, 2025,  6, 14, 64, "the day before"},
+    {1960,  6, 15, 2025,  6, 16, 65, "the day after"},
+    {1961,  6, 15, 2026,  6, 15, 65, "the birthday, neither a leap year"},
+    {1961,  6, 15, 2026,  6, 14, 64, "the day before, neither a leap year"},
+    // 31 December and 1 January
+    {2000, 12, 31, 2025, 12, 31, 25, "31 December, born in a leap year (was 24)"},
+    {2000, 12, 31, 2025, 12, 30, 24, "30 December, born 31 December in a leap year"},
+    {2001, 12, 31, 2024, 12, 31, 23, "31 December, as of a leap year"},
+    {2001, 12, 31, 2024, 12, 30, 22, "the day before 31 December, as of a leap year (was 23)"},
+    {2000,  1,  1, 2025,  1,  1, 25, "1 January"},
+    {2000,  1,  1, 2024, 12, 31, 24, "31 December, born 1 January"},
+    // a birthday after February when one year is a leap year and the other is not
+    {2000,  3,  1, 2025,  3,  1, 25, "1 March, born in a leap year (was 24)"},
+    {2000,  3,  1, 2025,  2, 28, 24, "28 February, born 1 March in a leap year"},
+    {2001,  3,  1, 2024,  3,  1, 23, "1 March, as of a leap year"},
+    {2001,  3,  1, 2024,  2, 29, 22, "29 February, born 1 March (was 23)"},
+    {2001,  3,  2, 2024,  3,  1, 22, "the day before 2 March, as of a leap year (was 23)"},
+    {2001,  3,  2, 2024,  3,  2, 23, "2 March, as of a leap year"},
+    {2004,  7,  4, 2028,  7,  4, 24, "both leap years"},
+    {2004,  7,  4, 2028,  7,  3, 23, "the day before, both leap years"},
+    // born on 29 February
+    {2000,  2, 29, 2025,  2, 28, 24, "28 February, born 29 February, no 29 February this year"},
+    {2000,  2, 29, 2025,  3,  1, 25, "1 March, born 29 February, no 29 February this year"},
+    {2000,  2, 29, 2024,  2, 29, 24, "29 February, born 29 February"},
+    {2000,  2, 29, 2024,  2, 28, 23, "28 February, born 29 February, a leap year"},
+    {2000,  2, 29, 2024,  3,  1, 24, "1 March, born 29 February, a leap year"},
+    // February before the 29th is the same in every year
+    {2000,  2, 28, 2025,  2, 28, 25, "28 February, born in a leap year"},
+    {2001,  2, 28, 2024,  2, 28, 23, "28 February, as of a leap year"},
+    {2001,  2, 28, 2024,  2, 27, 22, "27 February, born 28 February"},
+    // the same day and before the birth date
+    {2025,  5,  5, 2025,  5,  5,  0, "the day of birth"},
+    {2025,  5,  5, 2025,  5,  4, -1, "the day before birth"},
+  };
+  for(auto const& r: rows) {
+    rdf::LDate lhs(rdf::date(r.by, r.bm, r.bd));
+    rdf::LDate rhs(rdf::date(r.ay, r.am, r.ad));
+    auto res = boost::apply_visitor(op, rdf::RdfAstType(lhs), rdf::RdfAstType(rhs));
+    EXPECT_EQ(res, rdf::RdfAstType(rdf::LInt32(r.age)))
+      << r.by << "-" << r.bm << "-" << r.bd << " age_as_of "
+      << r.ay << "-" << r.am << "-" << r.ad << ": " << r.why;
+  }
+}
+
 TEST_F(ExprOpTest, AgeVisistorTest3) {
   AgeInMonthsAsOfVisitor op(this->rete_session.get(), nullptr);
   rdf::LDate lhs(rdf::date(2000, 7, 27));
@@ -513,7 +570,112 @@ TEST_F(ExprOpTest, AgeVisistorTest4) {
   rdf::LDate lhs(rdf::date(2000, 7, 27));
   rdf::LDate rhs(rdf::date(2020, 4, 27));
   auto res = boost::apply_visitor(op, rdf::RdfAstType(lhs), rdf::RdfAstType(rhs));
-  EXPECT_EQ(res, rdf::RdfAstType(rdf::LInt32(19*12 + 4)));
+  // 19 years and 9 months; 232 (19*12 + 4) until 2026-12-20, which left out the 5
+  // months from July to December of the birth year
+  EXPECT_EQ(res, rdf::RdfAstType(rdf::LInt32(19*12 + 9)));
+}
+
+// age_in_months_as_of counts the whole months from the birth date to the as-of date
+// (2026-12-20): a month counts on the day of the month the person was born on, and a day
+// the as-of month does not have is not reached in it, so born on the 31st the month counts
+// on the 1st of the month after a shorter month, as PostgreSQL's age() gives. Until then it
+// compared the day of the year and was up to 11 months too young or a month too old; the
+// rows marked "was" give what it gave.
+TEST_F(ExprOpTest, AgeInMonthsAsOfCountsWholeMonths) {
+  AgeInMonthsAsOfVisitor op(this->rete_session.get(), nullptr);
+  struct Row { int by, bm, bd, ay, am, ad, months; char const* why; };
+  Row rows[] = {
+    // the birthday, the day before and the day after
+    {1960,  6, 15, 2025,  6, 15, 65*12,      "the birthday (was 774)"},
+    {1960,  6, 15, 2025,  6, 14, 64*12 + 11, "the day before the birthday (was 774)"},
+    {1960,  6, 15, 2025,  6, 16, 65*12,      "the day after the birthday (was 774)"},
+    // each month boundary: the day of the month born on, and the day before it
+    {2000,  7, 27, 2020,  8, 26, 20*12,      "the day before a month (was 241)"},
+    {2000,  7, 27, 2020,  8, 27, 20*12 + 1,  "a month"},
+    {2000,  7, 27, 2020, 12, 27, 20*12 + 5,  "December"},
+    {2000,  7, 27, 2021,  1, 26, 20*12 + 5,  "the day before a month, across a new year (was 241)"},
+    {2000,  7, 27, 2021,  1, 27, 20*12 + 6,  "a month, across a new year (was 241)"},
+    {2000,  7, 27, 2021,  6, 27, 20*12 + 11, "the month before the birthday (was 246)"},
+    {2000,  7,  1, 2020,  7,  1, 20*12,      "born on the 1st, the birthday (was 235)"},
+    {2000,  7,  1, 2020,  6, 30, 19*12 + 11, "born on the 1st, the day before (was 234)"},
+    // a December birthday, before it and on it
+    {1990, 12, 20, 2025, 12, 19, 34*12 + 11, "December, before a December birthday (was 420)"},
+    {1990, 12, 20, 2025, 12, 20, 35*12,      "a December birthday"},
+    {1990, 12, 20, 2025, 11, 20, 34*12 + 11, "November, born in December"},
+    {1990, 12, 31, 2025, 12, 30, 34*12 + 11, "30 December, born 31 December (was 420)"},
+    {1990, 12, 31, 2025, 12, 31, 35*12,      "31 December, born 31 December"},
+    {1990,  1,  1, 2025, 12, 31, 35*12 + 11, "31 December, born 1 January"},
+    // born on the 31st: a shorter month's last day is not the 31st
+    {2025,  1, 31, 2025,  2, 28,  0,         "28 February, born 31 January (was 1)"},
+    {2025,  1, 31, 2025,  3,  1,  1,         "1 March, born 31 January (was 2)"},
+    {2025,  1, 31, 2025,  3, 31,  2,         "31 March, born 31 January"},
+    {2025,  1, 31, 2025,  4, 30,  2,         "30 April, born 31 January (was 3)"},
+    {2025,  1, 31, 2025,  5,  1,  3,         "1 May, born 31 January (was 4)"},
+    {2024,  1, 30, 2024,  2, 29,  0,         "29 February, born 30 January (was 1)"},
+    {2024,  1, 30, 2024,  3,  1,  1,         "1 March, born 30 January (was 2)"},
+    // leap years
+    {2000,  2, 29, 2025,  2, 28, 24*12 + 11, "28 February, born 29 February, no 29 February this year (was 290)"},
+    {2000,  2, 29, 2025,  3,  1, 25*12,      "1 March, born 29 February, no 29 February this year (was 291)"},
+    {2000,  2, 29, 2024,  2, 29, 24*12,      "29 February, born 29 February (was 278)"},
+    {2000,  2, 29, 2024,  2, 28, 23*12 + 11, "28 February, born 29 February, a leap year (was 278)"},
+    {2000,  3,  1, 2025,  3,  1, 25*12,      "1 March, born in a leap year (was 291)"},
+    {2001,  3,  1, 2024,  2, 29, 22*12 + 11, "29 February, born 1 March (was 266)"},
+    {2001,  3,  1, 2024,  3,  1, 23*12,      "1 March, as of a leap year"},
+    // the day of birth, and before the birth date: negative, -1 the day before, as age_as_of is
+    {2025,  5,  5, 2025,  5,  5,  0,         "the day of birth (was -7)"},
+    {2025,  5,  5, 2025,  5,  4, -1,         "the day before birth (was -7)"},
+    {2025,  5,  5, 2025,  4,  5, -1,         "a month before birth (was -8)"},
+    {2025,  5,  5, 2025,  4,  4, -2,         "a month and a day before birth (was -8)"},
+    {2025,  5,  5, 2024,  5,  5, -12,        "a year before birth"},
+  };
+  for(auto const& r: rows) {
+    rdf::LDate lhs(rdf::date(r.by, r.bm, r.bd));
+    rdf::LDate rhs(rdf::date(r.ay, r.am, r.ad));
+    auto res = boost::apply_visitor(op, rdf::RdfAstType(lhs), rdf::RdfAstType(rhs));
+    EXPECT_EQ(res, rdf::RdfAstType(rdf::LInt32(r.months)))
+      << r.by << "-" << r.bm << "-" << r.bd << " age_in_months_as_of "
+      << r.ay << "-" << r.am << "-" << r.ad << ": " << r.why;
+    // a birth date given as text is the same
+    std::ostringstream text;
+    text << r.by << "-" << std::setw(2) << std::setfill('0') << r.bm << "-" << std::setw(2) << r.bd;
+    res = boost::apply_visitor(op, rdf::RdfAstType(rdf::LString(text.str())), rdf::RdfAstType(rhs));
+    EXPECT_EQ(res, rdf::RdfAstType(rdf::LInt32(r.months))) << "text " << text.str() << ": " << r.why;
+  }
+  // null, and text that is not a date, are null
+  rdf::LDate d(rdf::date(2000, 7, 27));
+  EXPECT_EQ(boost::apply_visitor(op, rdf::RdfAstType(rdf::Null()), rdf::RdfAstType(d)), rdf::RdfAstType(rdf::Null()));
+  EXPECT_EQ(boost::apply_visitor(op, rdf::RdfAstType(d), rdf::RdfAstType(rdf::Null())), rdf::RdfAstType(rdf::Null()));
+  EXPECT_EQ(boost::apply_visitor(op, rdf::RdfAstType(rdf::LString("not a date")), rdf::RdfAstType(d)), rdf::RdfAstType(rdf::Null()));
+}
+
+// The age in months divided by 12, rounded down, is age_as_of, for every birth date in a
+// leap year and in the year after it and every as-of date of a leap year and the year after
+// it, before the birth date included.
+TEST_F(ExprOpTest, AgeInMonthsAsOfIsAgeAsOfInYears) {
+  AgeInMonthsAsOfVisitor months_op(this->rete_session.get(), nullptr);
+  AgeAsOfVisitor years_op(this->rete_session.get(), nullptr);
+  auto floor12 = [](int m) { return m >= 0 ? m / 12 : -((-m + 11) / 12); };
+  int checked = 0, wrong = 0;
+  for(rdf::date b(2000, 1, 1); b <= rdf::date(2001, 12, 31); b += boost::gregorian::days(1)) {
+    for(rdf::date a(1999, 12, 1); a <= rdf::date(2001, 12, 31); a += boost::gregorian::days(7)) {
+      auto m = boost::apply_visitor(months_op, rdf::RdfAstType(rdf::LDate(b)), rdf::RdfAstType(rdf::LDate(a)));
+      auto y = boost::apply_visitor(years_op, rdf::RdfAstType(rdf::LDate(b)), rdf::RdfAstType(rdf::LDate(a)));
+      checked++;
+      if(rdf::RdfAstType(rdf::LInt32(floor12(boost::get<rdf::LInt32>(m).data))) != y) {
+        if(++wrong <= 5) ADD_FAILURE() << b << " to " << a << ": " << m << " months, age_as_of " << y;
+      }
+    }
+    for(rdf::date a(2024, 1, 1); a <= rdf::date(2025, 12, 31); a += boost::gregorian::days(1)) {
+      auto m = boost::apply_visitor(months_op, rdf::RdfAstType(rdf::LDate(b)), rdf::RdfAstType(rdf::LDate(a)));
+      auto y = boost::apply_visitor(years_op, rdf::RdfAstType(rdf::LDate(b)), rdf::RdfAstType(rdf::LDate(a)));
+      checked++;
+      if(rdf::RdfAstType(rdf::LInt32(floor12(boost::get<rdf::LInt32>(m).data))) != y) {
+        if(++wrong <= 5) ADD_FAILURE() << b << " to " << a << ": " << m << " months, age_as_of " << y;
+      }
+    }
+  }
+  EXPECT_EQ(wrong, 0) << "of " << checked;
+  EXPECT_GT(checked, 500000);
 }
 TEST_F(ExprOpTest, MonthPeriodOfTest1) {
   MonthPeriodVisitor op(this->rete_session.get(), nullptr);
@@ -1595,9 +1757,14 @@ TEST(CharAt, TheEdges) {
   CharAtVisitor no_row(nullptr, nullptr);
   std::vector<std::pair<RDFTTYPE, RDFTTYPE>> const not_taken = {
     {T("abc"), RDFTTYPE(rdf::LInt64(1))}, {T("abc"), RDFTTYPE(rdf::LUInt32(1))},
-    {T("abc"), RDFTTYPE(rdf::LDouble(1.0))}, {T("abc"), T("1")}, {T("abc"), null},
-    {I(123), I(1)}, {null, I(0)},
+    {T("abc"), RDFTTYPE(rdf::LDouble(1.0))}, {T("abc"), T("1")}, {I(123), I(1)},
   };
+  // except a null operand, which is null in a session's rule too, null in, null out; it
+  // threw until 2026-12-11
+  for(auto const& [a, b]: std::vector<std::pair<RDFTTYPE, RDFTTYPE>>{{T("abc"), null}, {null, I(0)}}) {
+    EXPECT_EQ(or_threw(op, a, b), null) << a << " char_at " << b;
+    EXPECT_EQ(boost::apply_visitor(no_row, a, b), null) << a << " char_at " << b;
+  }
   for(auto const& [a, b]: not_taken) {
     auto res = or_threw(op, a, b);
     EXPECT_TRUE(res.which() == rdf::rdf_literal_string_t and
@@ -2090,6 +2257,454 @@ TEST(CastToAnUnsigned, ToTypeOfVisitor) {
   // and a negative number, as before
   EXPECT_TRUE(null(or_threw(cast, RDFTTYPE(rdf::LInt64(-1)), uint_t)));
   EXPECT_TRUE(null(or_threw(cast, RDFTTYPE(rdf::LInt32(-1)), ulong_t)));
+}
+
+
+// exist, exist_not and size_of take a blank node as their subject, in a session's rule:
+// the subject of a row multi_lookup serves is one (RManager::create_bnode in
+// LookupTable::lookup_internal_c). Until 2026-12-10 a blank node fell to the operators'
+// catch-all, which threw "Invalid arguments for exist_not" and failed the session. A
+// blank node the session does not hold is as a named resource it does not hold: exist
+// false, exist_not true, size_of 0.
+TEST_F(ExprOpTest, ExistExistNotAndSizeOfTakeABlankNodeSubject) {
+  SessionRow sr;
+  auto sess = this->rete_session->rdf_session();
+  auto rmgr = sess->rmgr();
+  auto row = rmgr->create_bnode();
+  auto column = rmgr->create_resource("column");
+  rmgr->create_resource("absent");
+  sess->insert(row, column, rmgr->create_literal("a"));
+  sess->insert(row, column, rmgr->create_literal("b"));
+  ExistVisitor exist(this->rete_session.get(), sr.row.get());
+  ExistNotVisitor exist_not(this->rete_session.get(), sr.row.get());
+  SizeOfVisitor size_of(this->rete_session.get(), sr.row.get());
+  RDFTTYPE const bn = *row;
+  RDFTTYPE const unknown_bn = rdf::BlankNode(987654);
+  RDFTTYPE const has = rdf::NamedResource("column");
+  RDFTTYPE const absent = rdf::NamedResource("absent");
+  auto I = [](int v) { return RDFTTYPE(rdf::LInt32(v)); };
+  EXPECT_EQ(or_threw(exist, bn, has), I(1));
+  EXPECT_EQ(or_threw(exist, bn, absent), I(0));
+  EXPECT_EQ(or_threw(exist_not, bn, has), I(0));
+  EXPECT_EQ(or_threw(exist_not, bn, absent), I(1));
+  EXPECT_EQ(or_threw(size_of, bn, has), I(2));
+  EXPECT_EQ(or_threw(size_of, bn, absent), I(0));
+  EXPECT_EQ(or_threw(exist, unknown_bn, has), I(0));
+  EXPECT_EQ(or_threw(exist_not, unknown_bn, has), I(1));
+  EXPECT_EQ(or_threw(size_of, unknown_bn, has), I(0));
+  // a named subject is as it was
+  sess->insert(rmgr->create_resource("subject"), column, rmgr->create_literal("a"));
+  EXPECT_EQ(or_threw(exist, RDFTTYPE(rdf::NamedResource("subject")), has), I(1));
+  EXPECT_EQ(or_threw(exist_not, RDFTTYPE(rdf::NamedResource("subject")), has), I(0));
+  // a subject that is not a node still throws in a session's rule
+  auto threw = [](RDFTTYPE r) { auto const* t = boost::get<rdf::LString>(&r); return t and t->data.rfind("threw:", 0) == 0; };
+  EXPECT_TRUE(threw(or_threw(exist_not, RDFTTYPE(rdf::LString("x")), has)));
+  EXPECT_TRUE(threw(or_threw(exist_not, bn, RDFTTYPE(rdf::LString("column")))));
+}
+
+
+// exist, exist_not and size_of of a null operand, either side, are null in, null out
+// (2026-12-11), in a session's rule as with no row: a lookup that found no row is null.
+// Until then a null subject fell to the catch-all, which threw "Invalid arguments for
+// exist_not" and failed the session. Not false, true and 0, because a null subject can
+// hold triples: the graph refuses only a missing node, and null is a node, so a
+// consequent whose subject is null asserts one, and an answer read from the graph would
+// depend on whether a rule had. A subject that is text or a number still throws.
+TEST_F(ExprOpTest, ExistExistNotAndSizeOfOfNull) {
+  SessionRow sr;
+  auto sess = this->rete_session->rdf_session();
+  auto rmgr = sess->rmgr();
+  auto column = rmgr->create_resource("column");
+  ExistVisitor exist(this->rete_session.get(), sr.row.get());
+  ExistNotVisitor exist_not(this->rete_session.get(), sr.row.get());
+  SizeOfVisitor size_of(this->rete_session.get(), sr.row.get());
+  RDFTTYPE const nil = rdf::Null();
+  RDFTTYPE const has = rdf::NamedResource("column");
+  RDFTTYPE const subject = rdf::NamedResource("column");
+  auto null = [](RDFTTYPE r) { return r.which() == rdf::rdf_null_t; };
+  auto threw = [](RDFTTYPE r) { auto const* t = boost::get<rdf::LString>(&r); return t and t->data.rfind("threw:", 0) == 0; };
+  for(int with_a_null_subject_triple: {0, 1}) {
+    if(with_a_null_subject_triple) {
+      // what makes null rather than false the answer: the graph holds this triple
+      sess->insert(rmgr->get_null(), column, rmgr->create_literal("a"));
+      ASSERT_NE(sess->get_object(rmgr->get_null(), column), nullptr);
+    }
+    EXPECT_TRUE(null(or_threw(exist, nil, has))) << or_threw(exist, nil, has);
+    EXPECT_TRUE(null(or_threw(exist_not, nil, has))) << or_threw(exist_not, nil, has);
+    EXPECT_TRUE(null(or_threw(size_of, nil, has))) << or_threw(size_of, nil, has);
+  }
+  // a null property, and both, are null too
+  EXPECT_TRUE(null(or_threw(exist, subject, nil)));
+  EXPECT_TRUE(null(or_threw(exist_not, subject, nil)));
+  EXPECT_TRUE(null(or_threw(size_of, nil, nil)));
+  // a subject that is not a node, and a property that is not a resource, still throw
+  EXPECT_TRUE(threw(or_threw(exist_not, RDFTTYPE(rdf::LString("x")), has)));
+  EXPECT_TRUE(threw(or_threw(exist, RDFTTYPE(rdf::LInt32(1)), has)));
+  EXPECT_TRUE(threw(or_threw(size_of, subject, RDFTTYPE(rdf::LString("column")))));
+  // a filter on one does not pass, and raises nothing
+  auto filter = create_expr_binary_operator<ExistNotVisitor>(0, create_expr_cst(nil), create_expr_cst(has));
+  EXPECT_FALSE(filter->eval_filter(this->rete_session.get(), sr.row.get()));
+}
+
+
+// The unary string operators give null for a null argument, in a session's rule as with
+// no row: to_upper, to_lower, trim, length_of, parse_usd_currency, uuid_md5 and
+// uuid_sha1. Each threw "Invalid arguments for ..." in a session's rule and failed the
+// session. An argument that is neither text nor null still throws in a session's rule.
+TEST(StringOperators, NullInNullOut) {
+  SessionRow sr;
+  To_upperVisitor to_upper(nullptr, sr.row.get());
+  To_lowerVisitor to_lower(nullptr, sr.row.get());
+  TrimVisitor trim(nullptr, sr.row.get());
+  LengthOfVisitor length_of(nullptr, sr.row.get());
+  ParseUsdCurrencyVisitor parse_usd_currency(nullptr, sr.row.get());
+  CreateNamedMd5UUIDVisitor uuid_md5(nullptr, sr.row.get());
+  CreateNamedSha1UUIDVisitor uuid_sha1(nullptr, sr.row.get());
+  auto null = [](RDFTTYPE r) { return r.which() == rdf::rdf_null_t; };
+  auto threw = [](RDFTTYPE r) { auto const* t = boost::get<rdf::LString>(&r); return t and t->data.rfind("threw:", 0) == 0; };
+  RDFTTYPE const nil = rdf::Null();
+  RDFTTYPE const five = rdf::LInt32(5);
+  auto check = [&](auto & op, char const* name, RDFTTYPE text, RDFTTYPE expected) {
+    EXPECT_TRUE(null(or_threw(op, nil))) << name << " of null: " << or_threw(op, nil);
+    EXPECT_TRUE(threw(or_threw(op, five))) << name << " of 5";
+    EXPECT_EQ(or_threw(op, text), expected) << name << " of " << text;
+  };
+  check(to_upper, "to_upper", rdf::LString("ab"), rdf::LString("AB"));
+  check(to_lower, "to_lower", rdf::LString("AB"), rdf::LString("ab"));
+  check(trim, "trim", rdf::LString("  ab "), rdf::LString("ab"));
+  check(length_of, "length_of", rdf::LString("abc"), rdf::LInt32(3));
+  check(parse_usd_currency, "parse_usd_currency", rdf::LString("$1,234.50"), rdf::LDouble(1234.5));
+  EXPECT_TRUE(null(or_threw(uuid_md5, nil)));
+  EXPECT_TRUE(threw(or_threw(uuid_md5, five)));
+  EXPECT_TRUE(null(or_threw(uuid_sha1, nil)));
+  EXPECT_TRUE(threw(or_threw(uuid_sha1, five)));
+  // the messages name the operator
+  EXPECT_EQ(or_threw(trim, five), RDFTTYPE(rdf::LString("threw: Invalid arguments for trim: (5)")));
+  EXPECT_EQ(or_threw(to_lower, five), RDFTTYPE(rdf::LString("threw: Invalid arguments for to_lower: (5)")));
+  EXPECT_EQ(or_threw(parse_usd_currency, five), RDFTTYPE(rdf::LString("threw: Invalid arguments for parse_usd_currency: (5)")));
+  EXPECT_EQ(or_threw(uuid_sha1, five), RDFTTYPE(rdf::LString("threw: Invalid arguments for uuid_sha1: (5)")));
+}
+
+// Null in, null out for the operators that still threw on a null operand in a session's
+// rule, which failed the session (2026-12-11): the binary string operators, not,
+// create_entity, create_literal, create_resource, and the aggregates. An operand that is
+// neither null nor of a type the operator takes still throws in a session's rule. (The
+// aggregates gave null for a blank-node subject too until later that day, when they
+// came to aggregate a held blank node's values: AggregatesOverABlankNodeSubject.)
+TEST(NullInNullOut, BinaryStringNotCreateAndAggregates) {
+  SessionRow sr;
+  auto const* row = sr.row.get();
+  auto null = [](RDFTTYPE r) { return r.which() == rdf::rdf_null_t; };
+  auto threw = [](RDFTTYPE r) { auto const* t = boost::get<rdf::LString>(&r); return t and t->data.rfind("threw:", 0) == 0; };
+  RDFTTYPE const nil = rdf::Null();
+  RDFTTYPE const five = rdf::LInt32(5);
+  RDFTTYPE const text = rdf::LString("abc");
+  RDFTTYPE const res = rdf::NamedResource("r");
+  RDFTTYPE const bn = rdf::BlankNode(3);
+
+  // binary: null on either side, or both, is null; a wrong type still throws
+  auto binary = [&](auto op, char const* name, RDFTTYPE l, RDFTTYPE r) {
+    EXPECT_TRUE(null(or_threw(op, nil, r))) << "null " << name << " " << r << ": " << or_threw(op, nil, r);
+    EXPECT_TRUE(null(or_threw(op, l, nil))) << l << " " << name << " null: " << or_threw(op, l, nil);
+    EXPECT_TRUE(null(or_threw(op, nil, nil))) << "null " << name << " null";
+    EXPECT_TRUE(threw(or_threw(op, bn, r))) << "a blank node " << name << " " << r;
+  };
+  binary(RegexVisitor(nullptr, row), "literal_regex", text, RDFTTYPE(rdf::LString("(b)")));
+  binary(ContainsVisitor(nullptr, row), "contains", text, text);
+  binary(StartsWithVisitor(nullptr, row), "starts_with", text, text);
+  binary(EndsWithVisitor(nullptr, row), "ends_with", text, text);
+  binary(ApplyFormatVisitor(nullptr, row), "apply_format", text, RDFTTYPE(rdf::LString("%s")));
+  binary(SubstringOfVisitor(nullptr, row), "substring_of", res, text);
+  binary(CharAtVisitor(nullptr, row), "char_at", text, RDFTTYPE(rdf::LInt32(1)));
+  binary(ReplaceCharOfVisitor(nullptr, row), "replace_char_of", res, text);
+  // and what they did compute, they still do
+  { RegexVisitor op(nullptr, row); EXPECT_EQ(or_threw(op, text, RDFTTYPE(rdf::LString("(b)"))), RDFTTYPE(rdf::LString("b"))); }
+  { ContainsVisitor op(nullptr, row); EXPECT_EQ(or_threw(op, text, RDFTTYPE(rdf::LString("bc"))), rdf::True()); }
+  { CharAtVisitor op(nullptr, row); EXPECT_EQ(or_threw(op, text, RDFTTYPE(rdf::LInt32(1))), RDFTTYPE(rdf::LString("b"))); }
+  { ApplyFormatVisitor op(nullptr, row); EXPECT_EQ(or_threw(op, five, RDFTTYPE(rdf::LString("<%s>"))), RDFTTYPE(rdf::LString("<5>"))); }
+  // the messages name the operator: literal_regex said REGEX
+  { RegexVisitor op(nullptr, row);
+    EXPECT_EQ(or_threw(op, five, text), RDFTTYPE(rdf::LString("threw: Invalid arguments for literal_regex: (5, abc)"))); }
+
+  // unary: null is null; a type the operator does not take still throws
+  auto unary = [&](auto op, char const* name, RDFTTYPE wrong) {
+    EXPECT_TRUE(null(or_threw(op, nil))) << name << " of null: " << or_threw(op, nil);
+    EXPECT_TRUE(threw(or_threw(op, wrong))) << name << " of " << wrong;
+  };
+  unary(CreateLiteralVisitor(nullptr, row), "create_literal", res);
+  unary(CreateResourceVisitor(nullptr, row), "create_resource", RDFTTYPE(rdf::LDouble(1.5)));
+  // create_entity of null makes no entity, so it needs no session here
+  { CreateEntityVisitor op(nullptr, row); EXPECT_TRUE(null(or_threw(op, nil))); }
+  { NotVisitor op(nullptr, row); EXPECT_EQ(or_threw(op, five), rdf::False()); }
+  { NotVisitor op(nullptr, row); EXPECT_TRUE(null(or_threw(op, nil))); }
+
+  // range and create_uuid_resource (later on 2026-12-11): null, either operand of range;
+  // an operand of another type still throws
+  binary(RangeVisitor(nullptr, row), "range", RDFTTYPE(rdf::LInt32(1)), RDFTTYPE(rdf::LInt32(2)));
+  { RangeVisitor op(nullptr, row); EXPECT_TRUE(threw(or_threw(op, five, text))); }
+  { RangeVisitor op(nullptr, row); EXPECT_TRUE(threw(or_threw(op, RDFTTYPE(rdf::LInt64(1)), five))); }
+  unary(CreateUUIDResourceVisitor(nullptr, row), "create_uuid_resource", res);
+  { CreateUUIDResourceVisitor op(nullptr, row); EXPECT_TRUE(threw(or_threw(op, bn))); }
+  { CreateUUIDResourceVisitor op(nullptr, row);
+    EXPECT_EQ(or_threw(op, five).which(), rdf::rdf_named_resource_t); }
+  { CreateResourceVisitor op(nullptr, row); EXPECT_EQ(or_threw(op, text), RDFTTYPE(rdf::NamedResource("abc"))); }
+
+  // aggregates: a null operand is null; a subject that is neither a node nor null still
+  // throws
+  auto aggregate = [&](auto op, char const* name) {
+    EXPECT_TRUE(null(or_threw(op, nil, res))) << "null " << name << ": " << or_threw(op, nil, res);
+    EXPECT_TRUE(null(or_threw(op, res, nil))) << name << " null: " << or_threw(op, res, nil);
+    EXPECT_TRUE(threw(or_threw(op, five, res))) << "5 " << name;
+    EXPECT_TRUE(threw(or_threw(op, text, res))) << "\"abc\" " << name;
+  };
+  aggregate(MaxOfVisitor(nullptr, row), "max_of");
+  aggregate(MinOfVisitor(nullptr, row), "min_of");
+  aggregate(SortedHeadVisitor(nullptr, row), "sorted_head");
+  aggregate(SumValuesVisitor(nullptr, row), "sum_values");
+  aggregate(JoinValuesVisitor(nullptr, row), "join_values");
+}
+
+
+// The aggregates take a blank node as their subject (2026-12-11), as exist, exist_not
+// and size_of do since 2026-12-10: the subject of a row multi_lookup serves is one. A
+// blank node the session holds is aggregated over its values as a named resource is,
+// since the operators read (subject, property, ?v) whatever the subject is. One it does
+// not hold, or one with no value of the property, is an aggregate over no values: null.
+// Earlier on 2026-12-11 every blank-node subject was null; before that it threw "Invalid
+// arguments for max_of" (or its own name) in a session's rule and failed the session.
+TEST_F(ExprOpTest, AggregatesOverABlankNodeSubject) {
+  SessionRow sr;
+  auto * sess = this->rete_session->rdf_session();
+  auto rmgr = sess->rmgr();
+  auto const* jr = rmgr->jets();
+  auto amount = rmgr->create_resource("amount");
+  auto name = rmgr->create_resource("name");
+  auto has = rmgr->create_resource("has");
+  auto weight = rmgr->create_resource("weight");
+  rmgr->create_resource("absent");
+  auto cfg = rmgr->create_resource("cfg");
+  sess->insert(cfg, jr->jets__entity_property, has);
+  sess->insert(cfg, jr->jets__value_property, weight);
+  sess->insert(cfg, jr->jets__operator, rmgr->create_literal(std::string("<")));
+  auto light = rmgr->create_resource("light");
+  auto heavy = rmgr->create_resource("heavy");
+  sess->insert(light, weight, rmgr->create_literal(int32_t(1)));
+  sess->insert(heavy, weight, rmgr->create_literal(int32_t(9)));
+  // the same values on a blank node and on a named resource
+  auto row = rmgr->create_bnode();
+  auto named = rmgr->create_resource("named");
+  for(auto s: {row, named}) {
+    sess->insert(s, amount, rmgr->create_literal(int32_t(3)));
+    sess->insert(s, amount, rmgr->create_literal(int32_t(5)));
+    sess->insert(s, name, rmgr->create_literal(std::string("a")));
+    sess->insert(s, name, rmgr->create_literal(std::string("b")));
+    sess->insert(s, has, light);
+    sess->insert(s, has, heavy);
+  }
+  MaxOfVisitor max_of(this->rete_session.get(), sr.row.get());
+  MinOfVisitor min_of(this->rete_session.get(), sr.row.get());
+  SortedHeadVisitor sorted_head(this->rete_session.get(), sr.row.get());
+  SumValuesVisitor sum_values(this->rete_session.get(), sr.row.get());
+  JoinValuesVisitor join_values(this->rete_session.get(), sr.row.get());
+  RDFTTYPE const bn = *row;
+  RDFTTYPE const nr = rdf::NamedResource("named");
+  RDFTTYPE const unheld = rdf::BlankNode(987654);
+  auto R = [](char const* n) { return RDFTTYPE(rdf::NamedResource(n)); };
+  auto null = [](RDFTTYPE r) { return r.which() == rdf::rdf_null_t; };
+  auto threw = [](RDFTTYPE r) { auto const* t = boost::get<rdf::LString>(&r); return t and t->data.rfind("threw:", 0) == 0; };
+
+  // a held blank node: as the named resource with the same values
+  EXPECT_EQ(or_threw(max_of, bn, R("amount")), RDFTTYPE(rdf::LInt32(5)));
+  EXPECT_EQ(or_threw(min_of, bn, R("amount")), RDFTTYPE(rdf::LInt32(3)));
+  EXPECT_EQ(or_threw(sum_values, bn, R("amount")), RDFTTYPE(rdf::LInt32(8)));
+  EXPECT_EQ(or_threw(sorted_head, bn, R("cfg")), R("light"));
+  EXPECT_FALSE(null(or_threw(join_values, bn, R("name"))));
+  EXPECT_EQ(or_threw(join_values, bn, R("name")), or_threw(join_values, nr, R("name")));
+  EXPECT_EQ(or_threw(max_of, bn, R("amount")), or_threw(max_of, nr, R("amount")));
+  EXPECT_EQ(or_threw(min_of, bn, R("amount")), or_threw(min_of, nr, R("amount")));
+  EXPECT_EQ(or_threw(sum_values, bn, R("amount")), or_threw(sum_values, nr, R("amount")));
+  EXPECT_EQ(or_threw(sorted_head, bn, R("cfg")), or_threw(sorted_head, nr, R("cfg")));
+
+  // no values: a held blank node without the property, and a blank node not held
+  for(auto const& s: {bn, unheld}) {
+    RDFTTYPE const p = s == bn ? R("absent") : R("amount");
+    EXPECT_TRUE(null(or_threw(max_of, s, p))) << s << " max_of " << p;
+    EXPECT_TRUE(null(or_threw(min_of, s, p))) << s << " min_of " << p;
+    EXPECT_TRUE(null(or_threw(sum_values, s, p))) << s << " sum_values " << p;
+    EXPECT_TRUE(null(or_threw(join_values, s, p))) << s << " join_values " << p;
+  }
+  EXPECT_TRUE(null(or_threw(sorted_head, unheld, R("cfg"))));
+
+  // a property the session does not hold names no value: null (2026-12-13; until then it
+  // threw, as for a named subject); a property that is not a resource still throws
+  EXPECT_TRUE(null(or_threw(max_of, bn, R("nowhere"))));
+  EXPECT_TRUE(null(or_threw(sum_values, unheld, R("nowhere"))));
+  EXPECT_TRUE(threw(or_threw(min_of, bn, RDFTTYPE(rdf::LString("amount")))));
+}
+
+
+// `and` and `or` read each operand as a filter does (2026-12-11): a number is true when
+// it is not zero; text by rdf::parse_bool, empty text not true, and text outside the
+// spellings of a bool an exception and a null result; a resource, a blank node, a date
+// and a datetime true; null not true. The result is 1, 0 or null. Earlier on 2026-12-11
+// (jetstore#2829) a resource, a blank node, a date and a datetime were not true; before
+// that any text that was not empty was true and any pair that was not two numbers or two
+// texts was 0, so "false" and "false" was 1, and 1 or null was 0.
+//
+// The right operand is not evaluated when the left one decides: for `and` a left operand
+// that is not true, for `or` one that is true, and for both one that raised an exception.
+TEST(LogicalOperators, AndAndOrFollowTheTruthSpecification) {
+  SessionRow sr;
+  auto cst = [](RDFTTYPE v) { return create_expr_cst(v); };
+  // a right operand that throws whenever it is evaluated in a session's rule
+  auto boom = create_expr_unary_operator<RaiseExceptionVisitor>(0, cst(rdf::LString("evaluated")));
+  auto eval = [&](ExprBasePtr e) -> RDFTTYPE {
+    try { return e->eval(nullptr, sr.row.get()); }
+    catch(std::exception const& ex) { return rdf::LString(std::string("threw: ") + ex.what()); }
+  };
+  auto threw = [](RDFTTYPE r) { auto const* t = boost::get<rdf::LString>(&r); return t and t->data.rfind("threw:", 0) == 0; };
+  auto and_of = [&](RDFTTYPE l, ExprBasePtr r) { return eval(create_expr_binary_operator<AndVisitor>(0, cst(l), r)); };
+  auto or_of = [&](RDFTTYPE l, ExprBasePtr r) { return eval(create_expr_binary_operator<OrVisitor>(0, cst(l), r)); };
+  RDFTTYPE const T = rdf::True();
+  RDFTTYPE const F = rdf::False();
+  RDFTTYPE const N = rdf::Null();
+  auto S = [](char const* t) { return RDFTTYPE(rdf::LString(t)); };
+
+  std::vector<RDFTTYPE> const not_true = {
+    rdf::Null(),
+    rdf::LInt32(0), rdf::LUInt32(0), rdf::LInt64(0), rdf::LUInt64(0), rdf::LDouble(0),
+    S(""), S("  "), S("false"), S("F"), S(" no "), S("0"),
+  };
+  std::vector<RDFTTYPE> const is_true = {
+    rdf::NamedResource("r"), rdf::BlankNode(3), rdf::LDate(rdf::date(2025, 1, 1)),
+    rdf::LDatetime(rdf::parse_datetime("2025-01-01T10:00:00")),
+    rdf::LInt32(1), rdf::LUInt32(2), rdf::LInt64(-3), rdf::LUInt64(4), rdf::LDouble(0.5),
+    rdf::LDouble(std::numeric_limits<double>::quiet_NaN()),
+    S("true"), S("T"), S(" Yes "), S("y"), S("1"),
+  };
+  std::vector<RDFTTYPE> const not_a_bool = {S("x"), S("maybe"), S("2"), S("-1")};
+
+  // the short circuit, operand by operand
+  for(auto const& l: not_true) {
+    EXPECT_EQ(and_of(l, boom), F) << l << " and ... is not evaluated";
+    EXPECT_TRUE(threw(or_of(l, boom))) << l << " or ... is evaluated";
+  }
+  for(auto const& l: is_true) {
+    EXPECT_TRUE(threw(and_of(l, boom))) << l << " and ... is evaluated";
+    EXPECT_EQ(or_of(l, boom), T) << l << " or ... is not evaluated";
+  }
+  for(auto const& l: not_a_bool) {
+    EXPECT_EQ(and_of(l, boom), N) << l << " and ... is null, not evaluated";
+    EXPECT_EQ(or_of(l, boom), N) << l << " or ... is null, not evaluated";
+  }
+
+  // the table, row by row: the expected result from each operand's truth, and the
+  // expression against it and against the visitor applied to both operands
+  enum Kind { kFalse, kTrue, kError };
+  std::vector<std::pair<RDFTTYPE, Kind>> grid;
+  for(auto const& v: not_true) grid.emplace_back(v, kFalse);
+  for(auto const& v: is_true) grid.emplace_back(v, kTrue);
+  for(auto const& v: not_a_bool) grid.emplace_back(v, kError);
+  auto result = [&](Kind k) { return k == kTrue ? T : k == kFalse ? F : N; };
+  AndVisitor and_table(nullptr, sr.row.get());
+  OrVisitor or_table(nullptr, sr.row.get());
+  for(auto const& [l, lk]: grid) {
+    for(auto const& [r, rk]: grid) {
+      RDFTTYPE const and_expected = lk == kError ? N : lk == kFalse ? F : result(rk);
+      RDFTTYPE const or_expected = lk == kError ? N : lk == kTrue ? T : result(rk);
+      EXPECT_EQ(and_of(l, cst(r)), and_expected) << l << " and " << r;
+      EXPECT_EQ(or_of(l, cst(r)), or_expected) << l << " or " << r;
+      EXPECT_EQ(boost::apply_visitor(and_table, l, r), and_expected) << l << " and " << r << ", the visitor";
+      EXPECT_EQ(boost::apply_visitor(or_table, l, r), or_expected) << l << " or " << r << ", the visitor";
+    }
+  }
+
+  // the cases whose result changed on 2026-12-11
+  EXPECT_EQ(and_of(S("false"), cst(S("false"))), F);   // was 1: text not empty
+  EXPECT_EQ(and_of(S("yes"), cst(rdf::LInt32(1))), T);  // was 0: text with a number
+  EXPECT_EQ(or_of(rdf::LInt32(1), cst(rdf::Null())), T); // was 0: a number with null
+  EXPECT_EQ(or_of(rdf::LInt32(1), cst(S("x"))), T);     // was 0; "x" is not evaluated
+  EXPECT_EQ(and_of(rdf::LInt32(1), cst(S("x"))), N);    // was 0; "x" is not a bool
+  EXPECT_EQ(or_of(S("no"), cst(S(""))), F);             // was 1: text not empty
+  // and later the same day, a resource, a blank node, a date and a datetime: true, as a
+  // filter reads them
+  EXPECT_EQ(or_of(rdf::LInt32(0), cst(rdf::NamedResource("r"))), T);  // was 0
+  EXPECT_EQ(and_of(rdf::LDate(rdf::date(2025, 1, 1)), cst(rdf::LInt32(1))), T);  // was 0
+  EXPECT_EQ(and_of(rdf::BlankNode(3), cst(rdf::Null())), F);  // null is not true
+  // and a result that did not
+  EXPECT_EQ(and_of(rdf::LInt32(2), cst(rdf::LDouble(0.5))), T);
+
+  // the guard of the report: (is_literal ?x) and ((trim ?x) == "") with ?x not a literal
+  for(auto const& x: {RDFTTYPE(rdf::NamedResource("r")), RDFTTYPE(rdf::BlankNode(3))}) {
+    auto trimmed_is_empty = create_expr_binary_operator<EqVisitor>(0,
+      create_expr_unary_operator<TrimVisitor>(0, cst(x)), cst(rdf::LString("")));
+    auto guarded = create_expr_binary_operator<AndVisitor>(0,
+      create_expr_unary_operator<IsLiteralVisitor>(0, cst(x)), trimmed_is_empty);
+    EXPECT_EQ(eval(guarded), F) << x;
+  }
+}
+
+
+// exp, ln and pow (2026-12-10): a number of any type is read as a double and the result
+// is a double; a result that is not a finite double is null, and so is an operand that
+// is not a number, with a row or without.
+TEST(ArithmeticTypes, ExpLnAndPow) {
+  SessionRow sr;
+  ExpVisitor exp_op(nullptr, sr.row.get());
+  LnVisitor ln_op(nullptr, sr.row.get());
+  PowVisitor pow_op(nullptr, sr.row.get());
+  auto D = [](double v) { return RDFTTYPE(rdf::LDouble(v)); };
+  auto null = [](RDFTTYPE r) { return r.which() == rdf::rdf_null_t; };
+  auto dbl = [](RDFTTYPE r) { auto const* d = boost::get<rdf::LDouble>(&r); return d ? d->data : -12345.0; };
+  double const inf = std::numeric_limits<double>::infinity();
+  double const nan = std::numeric_limits<double>::quiet_NaN();
+
+  // every number type is read as a double, and the result is a double
+  std::vector<RDFTTYPE> const twos = {rdf::LInt32(2), rdf::LUInt32(2), rdf::LInt64(2), rdf::LUInt64(2), rdf::LDouble(2)};
+  for(auto const& two: twos) {
+    EXPECT_EQ(or_threw(exp_op, two), D(std::exp(2.0))) << "exp " << two;
+    EXPECT_EQ(or_threw(ln_op, two), D(std::log(2.0))) << "ln " << two;
+    EXPECT_EQ(or_threw(pow_op, two, RDFTTYPE(rdf::LInt32(3))), D(8)) << two << " pow 3";
+    EXPECT_EQ(or_threw(pow_op, RDFTTYPE(rdf::LDouble(1.5)), two), D(2.25)) << "1.5 pow " << two;
+  }
+  // values
+  EXPECT_EQ(or_threw(exp_op, RDFTTYPE(rdf::LInt32(0))), D(1));
+  EXPECT_EQ(or_threw(ln_op, RDFTTYPE(rdf::LInt32(1))), D(0));
+  EXPECT_DOUBLE_EQ(dbl(or_threw(ln_op, or_threw(exp_op, RDFTTYPE(rdf::LDouble(1.25))))), 1.25);
+  EXPECT_DOUBLE_EQ(dbl(or_threw(exp_op, RDFTTYPE(rdf::LInt32(1)))), 2.718281828459045);
+  EXPECT_DOUBLE_EQ(dbl(or_threw(ln_op, RDFTTYPE(rdf::LInt32(10)))), 2.302585092994046);
+  EXPECT_EQ(or_threw(pow_op, RDFTTYPE(rdf::LInt32(2)), RDFTTYPE(rdf::LInt32(-1))), D(0.5));
+  EXPECT_EQ(or_threw(pow_op, RDFTTYPE(rdf::LInt32(4)), RDFTTYPE(rdf::LDouble(0.5))), D(2));
+  EXPECT_EQ(or_threw(pow_op, RDFTTYPE(rdf::LInt32(0)), RDFTTYPE(rdf::LInt32(0))), D(1));
+  EXPECT_EQ(or_threw(pow_op, RDFTTYPE(rdf::LInt32(-2)), RDFTTYPE(rdf::LInt32(3))), D(-8));
+  EXPECT_EQ(or_threw(pow_op, RDFTTYPE(rdf::LDouble(-2)), RDFTTYPE(rdf::LDouble(2))), D(4));
+  EXPECT_DOUBLE_EQ(dbl(or_threw(pow_op, RDFTTYPE(rdf::LDouble(1.25)), RDFTTYPE(rdf::LDouble(0.4)))), std::pow(1.25, 0.4));
+  EXPECT_EQ(or_threw(exp_op, RDFTTYPE(rdf::LDouble(-inf))), D(0));   // finite
+
+  // a result that is not a finite double is null
+  for(auto const& x: {RDFTTYPE(rdf::LInt32(0)), RDFTTYPE(rdf::LDouble(0)), RDFTTYPE(rdf::LInt32(-1)),
+      RDFTTYPE(rdf::LDouble(-0.5)), RDFTTYPE(rdf::LDouble(inf)), RDFTTYPE(rdf::LDouble(nan))}) {
+    EXPECT_TRUE(null(or_threw(ln_op, x))) << "ln " << x;
+  }
+  for(auto const& x: {RDFTTYPE(rdf::LInt32(1000)), RDFTTYPE(rdf::LDouble(inf)), RDFTTYPE(rdf::LDouble(nan))}) {
+    EXPECT_TRUE(null(or_threw(exp_op, x))) << "exp " << x;
+  }
+  EXPECT_TRUE(null(or_threw(pow_op, RDFTTYPE(rdf::LInt32(-8)), RDFTTYPE(rdf::LDouble(1.0 / 3)))));
+  EXPECT_TRUE(null(or_threw(pow_op, RDFTTYPE(rdf::LInt32(0)), RDFTTYPE(rdf::LInt32(-1)))));
+  EXPECT_TRUE(null(or_threw(pow_op, RDFTTYPE(rdf::LInt32(10)), RDFTTYPE(rdf::LInt32(400)))));
+  EXPECT_TRUE(null(or_threw(pow_op, RDFTTYPE(rdf::LDouble(nan)), RDFTTYPE(rdf::LInt32(2)))));
+
+  // an operand that is not a number is null, either operand of pow, with a row or without
+  std::vector<RDFTTYPE> const others = {rdf::Null(), rdf::LString("2"), rdf::LString(""), rdf::NamedResource("r"),
+    rdf::BlankNode(3), rdf::LDate(rdf::date(2025, 1, 1)), rdf::LDatetime(rdf::parse_datetime("2025-01-01T10:00:00"))};
+  ExpVisitor exp_no_row(nullptr, nullptr);
+  for(auto const& x: others) {
+    EXPECT_TRUE(null(or_threw(exp_op, x))) << "exp " << x;
+    EXPECT_TRUE(null(or_threw(exp_no_row, x))) << "exp " << x << " with no row";
+    EXPECT_TRUE(null(or_threw(ln_op, x))) << "ln " << x;
+    EXPECT_TRUE(null(or_threw(pow_op, x, RDFTTYPE(rdf::LInt32(2))))) << x << " pow 2";
+    EXPECT_TRUE(null(or_threw(pow_op, RDFTTYPE(rdf::LInt32(2)), x))) << "2 pow " << x;
+  }
 }
 
 

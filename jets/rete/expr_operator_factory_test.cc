@@ -68,5 +68,38 @@ TEST_F(OperatorFactoryTest, UnknownOperatorNameRaises) {
     << "an unknown unary operator must raise";
 }
 
+// exp, ln and pow are registered under their arity and compute through the factory
+TEST_F(OperatorFactoryTest, ExpLnAndPow) {
+  auto cst = [](rdf::RdfAstType v) { return create_expr_cst(v); };
+  auto two = cst(rdf::RdfAstType(rdf::LInt32(2)));
+  auto pow_expr = this->factory.create_binary_expr(0, two, "pow", cst(rdf::RdfAstType(rdf::LInt32(10))));
+  EXPECT_EQ(pow_expr->eval(nullptr, nullptr), rdf::RdfAstType(rdf::LDouble(1024)));
+  auto ln_of_exp = this->factory.create_unary_expr(0, "ln", this->factory.create_unary_expr(0, "exp", two));
+  EXPECT_EQ(ln_of_exp->eval(nullptr, nullptr), rdf::RdfAstType(rdf::LDouble(2)));
+  // log is not an operator: ln names the natural logarithm unambiguously
+  EXPECT_THROW(this->factory.create_unary_expr(0, "log", two), jets::rete_exception);
+}
+
+// and and or, built by name, read text as a bool and a number with a value of another
+// type by each operand's truth (2026-12-11): "false" and "false" was 1, 1 or null was 0
+TEST_F(OperatorFactoryTest, AndAndOrReadEachOperandsTruth) {
+  auto cst = [](rdf::RdfAstType v) { return create_expr_cst(v); };
+  auto text = [&](char const* t) { return cst(rdf::RdfAstType(rdf::LString(t))); };
+  auto one = this->operand();
+  auto eval = [](ExprBasePtr e) { return e->eval(nullptr, nullptr); };
+  EXPECT_EQ(eval(this->factory.create_binary_expr(0, text("false"), "and", text("false"))), rdf::False());
+  EXPECT_EQ(eval(this->factory.create_binary_expr(0, text("yes"), "and", one)), rdf::True());
+  EXPECT_EQ(eval(this->factory.create_binary_expr(0, one, "or", cst(rdf::Null()))), rdf::True());
+  EXPECT_EQ(eval(this->factory.create_binary_expr(0, text("no"), "or", text("x"))), rdf::Null());
+  // and, later the same day, a resource and a date are true, as a filter reads them, and
+  // not of one is 0: the and was 0, and the not null with no row and a throw with one
+  auto res = cst(rdf::RdfAstType(rdf::NamedResource("r")));
+  auto day = cst(rdf::RdfAstType(rdf::LDate(rdf::date(2025, 1, 1))));
+  EXPECT_EQ(eval(this->factory.create_binary_expr(0, one, "and", res)), rdf::True());
+  EXPECT_EQ(eval(this->factory.create_binary_expr(0, day, "and", one)), rdf::True());
+  EXPECT_EQ(eval(this->factory.create_unary_expr(0, "not", res)), rdf::False());
+  EXPECT_EQ(eval(this->factory.create_unary_expr(0, "not", day)), rdf::False());
+}
+
 }   // namespace
 }   // namespace jets::rete
